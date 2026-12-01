@@ -1,6 +1,6 @@
 # Matematika — Kelas XI · Semester 1
 
-Website materi Matematika kelas XI semester ganjil sesuai kisi-kisi: **bunga, anuitas, fungsi komposisi & invers, dan matriks** — 5 bab, 28 topik, 80 soal berpembahasan.
+Website materi Matematika kelas XI semester ganjil sesuai kisi-kisi: **bunga, anuitas, fungsi komposisi & invers, dan matriks** — 5 bab, 28 topik, 80 soal berpembahasan. Tiap topik diawali **Pengertian & gambaran konsep**: definisi, tabel makna simbol, intuisi "kenapa rumusnya bekerja", dan diagram SVG konsep.
 
 Pendekatan belajarnya berbeda dari mapel lain:
 
