@@ -1,288 +1,452 @@
-import { $, $$, esc } from './dom';
-import { COURSE } from './content';
-import { icon, chapterArt, CHAPTER_ICONS, FORMULAS } from './art';
-import { visualHTML } from './visuals';
-import type { SavedState, QuizSession, Question, LessonSection, TopicPlayer } from './types';
-'use strict';
-const reduced=matchMedia('(prefers-reduced-motion: reduce)'),KEY='matematika-xi-course-v1';
-const Q=new Map(COURSE.questions.map(q=>[q.id,q]));
-let current: number | 'mixed'=1,observer=null,searchTimer=null,storageOK=true,confirmPending=null;
-let readSet=new Set<string>();
-let saved: SavedState = {version:1,current:1,sessions:{}};
-try{const raw=JSON.parse(localStorage.getItem(KEY)||'null');if(raw?.version===1&&raw.sessions&&typeof raw.sessions==='object'&&!Array.isArray(raw.sessions)){saved=raw;saved.sessions={};current=raw.current==='mixed'||COURSE.chapters.some(c=>c.id===raw.current)?raw.current:1}}catch{storageOK=false}
-function save(){saved.current=current;try{localStorage.setItem(KEY,JSON.stringify({version:1,current:saved.current,sessions:{}}))}catch{storageOK=false}}
-function fillIcons(root=document){root.querySelectorAll('[data-icon]').forEach((n: HTMLElement)=>n.outerHTML=icon(n.dataset.icon!))}
-const activeMotions=new WeakMap();
-function motion(el,frames,duration=330,delay=0){
- if(!el)return;const previous=activeMotions.get(el);
- if(reduced.matches){previous?.cancel();activeMotions.delete(el);return}
- if(previous&&previous.playState!=='idle'&&previous.playState!=='finished'){const style=getComputedStyle(el);frames=[{...frames[0]},...frames.slice(1)];for(const key of Object.keys(frames[0]))if(['opacity','transform','translate','scale'].includes(key))frames[0][key]=style[key];previous.cancel()}
- const a=el.animate(frames,{duration,delay,easing:'cubic-bezier(.22,1,.36,1)',fill:'both'});activeMotions.set(el,a);
- a.finished.then(()=>{if(activeMotions.get(el)===a){a.cancel();activeMotions.delete(el)}}).catch(()=>{if(activeMotions.get(el)===a)activeMotions.delete(el)});
+import { chapters, chapterById, toneOf, shortTitleOf, plainIntro, termsOf, strip, gistOf, pad, secHref, babHref, COURSE_STATS, QGROUPS, babImg } from './data';
+import { materiView, mountReader, readerClick, applyFs } from './reader';
+import { matrixLabHTML, mountLab } from './lab';
+import { quizView, quizClick, resetQuiz, savedGrade } from './quiz';
+import {
+  $, $$, esc, icon, hydrateIcons, prefs, savePrefs, norm, plain,
+  isDone,
+} from './lib';
+import {
+  initHScroll, attachScrollbar, initPageScrollbar, gcBars, updateBars, VList,
+  lazyImg, initLazy, moveIndicator, scrollToEl, smoothScrollTo, reduced,
+} from './ui';
+
+const app = $('#app')!;
+
+/* lifecycle per halaman */
+let mounts: (() => void)[] = [];
+let disposers: (() => void)[] = [];
+const onMount = (f: () => void) => mounts.push(f);
+const onDispose = (f: () => void) => disposers.push(f);
+
+/* =============================================================
+   NAV
+   ============================================================= */
+const NAV = [
+  { href: '#/', label: 'Beranda', i: 'home', match: /^#\/?$/, ctx: null },
+  { href: '#/bab/1/materi', label: 'Materi', i: 'book', match: /^#\/bab\/\d+\/materi/, ctx: '/materi' },
+  { href: '#/bab/1', label: 'Peta bab', i: 'layers', match: /^#\/bab\/\d+$/, ctx: '' },
+  { href: '#/bab/1/latihan', label: 'Latihan', i: 'target', match: /^#\/bab\/\d+\/latihan/, ctx: '/latihan' },
+  { href: '#/latihan', label: 'Campuran', i: 'shuffle', match: /^#\/latihan/, ctx: null },
+  { href: '#/simulasi', label: 'Simulasi', i: 'clock', match: /^#\/simulasi/, ctx: null },
+];
+let navBuilt = false;
+let ctxBab = 1;
+function drawNav() {
+  const h = location.hash || '#/';
+  const nav = NAV.map(n => ({ ...n, href: n.ctx === null ? n.href : `#/bab/${ctxBab}${n.ctx}` }));
+  const joined = nav.map(n => n.href).join('|');
+  if (!navBuilt || joined !== $('#nav-links')?.dataset.nav) {
+    $('#nav-links')!.innerHTML = nav.map(n => `<a href="${n.href}">${n.label}</a>`).join('');
+    $('#tabbar')!.innerHTML = nav.map(n => `<a href="${n.href}">${icon(n.i)}<span>${n.label}</span></a>`).join('');
+    $('#nav-links')!.dataset.nav = joined;
+    navBuilt = true;
+    moveIndicator($('#nav-links'), 'a[aria-current]', true);
+    moveIndicator($('#tabbar'), 'a[aria-current]', true);
+  }
+  $$<HTMLAnchorElement>('#nav-links a, #tabbar a').forEach(a => {
+    const n = nav.find(x => x.href === a.getAttribute('href'))!;
+    if (n.match.test(h)) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
+  moveIndicator($('#nav-links'), 'a[aria-current]');
+  moveIndicator($('#tabbar'), 'a[aria-current]');
 }
-function chapter(){return COURSE.chapters.find(c=>c.id===current)}
-function sid(){return String(current)}
-function validSession(s: QuizSession | undefined,key: string): boolean{
- if(!s||!Array.isArray(s.order)||!s.options||!s.answers||typeof s.submitted!=='boolean')return false;
- const expected=key==='mixed'?null:COURSE.chapters.find(c=>String(c.id)===key)?.questions;
- if(s.order.length!==(expected?expected.length:40)||new Set(s.order).size!==s.order.length)return false;
- for(const id of s.order){const q=Q.get(id);if(!q||(expected&&!expected.includes(id)))return false;const opts=s.options[id];if(!Array.isArray(opts)||opts.length!==q.options.length||new Set(opts).size!==opts.length||opts.some(o=>!q.options.some(v=>v.id===o)))return false;if(s.answers[id]){const parts=s.answers[id].split('|');if(parts.some(p=>!opts.includes(p)))return false}}
- return true;
-}
-for(const key of Object.keys(saved.sessions))if(!['mixed',...COURSE.chapters.map(c=>String(c.id))].includes(key)||!validSession(saved.sessions[key],key))delete saved.sessions[key];
-function session(){return saved.sessions[sid()]||null}
-function isRightAns(q: Question,a?: string): boolean{if(!a)return false;return q.correctSet?a.split('|').sort().join('|')===q.correctSet.slice().sort().join('|'):a===q.correct}
-function score(s: QuizSession){let correct=0,blank=0;for(const id of s.order){if(!s.answers[id])blank++;else if(isRightAns(Q.get(id),s.answers[id]))correct++}return{correct,blank,wrong:s.order.length-correct-blank,total:s.order.length,value:Math.round(correct/s.order.length*100)}}
-function randomInt(n: number): number{if(globalThis.crypto?.getRandomValues){const limit=Math.floor(4294967296/n)*n,a=new Uint32Array(1);do{crypto.getRandomValues(a)}while(a[0]>=limit);return a[0]%n}return Math.floor(Math.random()*n)}
-function shuffle<T>(items: readonly T[]): T[]{const a=[...items];for(let i=a.length-1;i>0;i--){const j=randomInt(i+1);[a[i],a[j]]=[a[j],a[i]]}return a}
-function differentOrder<T>(a: readonly T[],prior: readonly T[] | null): T[]{const out=shuffle(a);if(out.length>1&&prior&&out.join('|')===prior.join('|'))[out[0],out[1]]=[out[1],out[0]];return out}
-function makeSession(key=sid()){
- const previous=saved.sessions[key];const pool=key==='mixed'?COURSE.questions.filter(q=>q.id.startsWith('P-')).map(q=>q.id):COURSE.chapters.find(c=>String(c.id)===key).questions;
- const order=differentOrder(pool,previous?.order),options: Record<string,string[]>={};
- // Pilihan Benar/Salah memakai urutan tetap; yang diacak adalah urutan soalnya.
- order.forEach(id=>{const opts=Q.get(id).options.map(o=>o.id);options[id]=opts.length===2?opts:differentOrder(opts,previous?.options?.[id])});
- saved.sessions[key]={order,options,answers:{},submitted:false};save();return saved.sessions[key];
+function drawTheme() {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  $('#theme')!.innerHTML = icon(dark ? 'sun' : 'moon');
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#171110' : '#faf1ee');
 }
 
-const GROUP_LABEL: Record<number, string> = {1:'A · Bunga',2:'B · Anuitas',3:'C · Relasi & Fungsi',4:'D · Fungsi Invers',5:'E · Matriks'};
-function examStartHTML(){
- const meta=[['Mata pelajaran','Matematika'],['Jumlah soal','40 soal'],['Jenis soal','Pilihan ganda'],['Penilaian','2,5 poin per soal']];
- const petunjuk=['Tulis diketahui dan ditanyakan sebelum menjawab.','Samakan satuan waktu dengan satuan suku bunga.','Bedakan yang ditanya bunga atau saldo akhir.','Periksa syarat rumus: invers ada jika bijektif, invers matriks ada jika det ≠ 0.','Setiap soal bernilai 2,5 poin. Nilai maksimal adalah 100.'];
- return `<div class="exam-start"><div class="exam-head"><div class="exam-emblem" aria-hidden="true">${chapterArt(7)}</div><div><span class="eyebrow">LATIHAN ULANGAN MATEMATIKA</span><h3>Uji Kemampuan — 40 Soal</h3><p>Empat puluh soal pilihan ganda dari lima bab kisi-kisi — bunga, anuitas, relasi dan fungsi, invers, serta matriks. Perhatikan satuan waktu dan bedakan bunga dengan saldo akhir.</p></div></div><div class="exam-meta">${meta.map(m=>`<span><small>${m[0]}</small><b>${m[1]}</b></span>`).join('')}</div><div class="exam-petunjuk"><b>Petunjuk pengerjaan</b><ol>${petunjuk.map(p=>`<li>${p}</li>`).join('')}</ol></div><div class="exam-actions"><button class="button primary" id="quiz-start">Mulai Uji Kemampuan ${icon('arrow')}</button><span class="exam-note">${icon('shuffle')}Urutan soal dan pilihan jawaban diacak setiap kali mulai atau dikerjakan ulang</span></div></div>`}
-function mixedBreakdown(){const s=session();if(!s||!s.submitted)return '';const per: Record<number,[number,number]>={1:[0,0],2:[0,0],3:[0,0],4:[0,0],5:[0,0]};for(const id of s.order){const q=Q.get(id);if(!q)continue;per[q.group][1]++;if(s.answers[id]&&isRightAns(q,s.answers[id]))per[q.group][0]++}return `<div class="sec-break">${[1,2,3,4,5].map(g=>`<span>${GROUP_LABEL[g]}: ${per[g][0]}/${per[g][1]}</span>`).join('')}</div>`}
+/* =============================================================
+   HOME
+   ============================================================= */
+function babCard(n: number) {
+  const ch = chapterById(n)!;
+  const grade = savedGrade(String(n));
+  const done = ch.sections.filter(s => isDone(s.id)).length;
+  const pct = Math.round(done / ch.sections.length * 100);
+  return `<a class="bab-card t-${toneOf(n)} reveal" href="${babHref(n)}">
+    <span class="bc-art" aria-hidden="true"><img src="${babImg(n)}" alt="" width="880" height="480" loading="lazy" decoding="async"></span>
+    <span class="bc-no">Bab ${pad(n)}</span>
+    <b>${esc(shortTitleOf(n))}</b>
+    <p>${esc(ch.subtitle)}</p>
+    <span class="bc-meta">${ch.sections.length} topik<i></i>${ch.questions.length} soal${grade !== null ? `<i></i>nilai ${grade}` : ''}</span>
+    ${done ? `<span class="bc-prog" aria-hidden="true"><i style="width:${pct}%"></i></span><span class="bc-done">${done}/${ch.sections.length} topik ditandai</span>` : ''}
+    <span class="bc-go">${icon('arrow')}</span>
+  </a>`;
+}
 
-function renderChapters(){
- const nav=$('#chapter-nav'),mixedCard=nav.querySelector('[data-chapter="mixed"]');
- if(nav.children.length===COURSE.chapters.length+1&&mixedCard){
-  for(const c of COURSE.chapters){const b=$(`#chapter-nav [data-chapter="${c.id}"]`),active=c.id===current;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));const ss=saved.sessions[String(c.id)],grade=ss?.submitted?score(ss).value:null;let badge=b.querySelector('.chapter-score');if(grade===null)badge?.remove();else{if(!badge){badge=document.createElement('span');badge.className='chapter-score';b.querySelector('.chapter-card-meta').append(badge)}badge.textContent=String(grade);badge.setAttribute('aria-label','Nilai terakhir '+grade)}}
-  const active=current==='mixed';mixedCard.classList.toggle('active',active);mixedCard.setAttribute('aria-pressed',String(active));
-  const ms=saved.sessions['mixed'],mg=ms?.submitted?score(ms).value:null;let mb=mixedCard.querySelector('.chapter-score');if(mg===null)mb?.remove();else{if(!mb){mb=document.createElement('span');mb.className='chapter-score';mixedCard.querySelector('.chapter-card-meta').append(mb)}mb.textContent=String(mg);mb.setAttribute('aria-label','Nilai terakhir '+mg)}
-  return}
- const ms=saved.sessions['mixed'],mg=ms?.submitted?score(ms).value:null;
- nav.innerHTML=COURSE.chapters.map(c=>{const s=saved.sessions[String(c.id)],grade=s?.submitted?score(s).value:null;return `<button class="chapter-button ${c.id===current?'active':''}" data-chapter="${c.id}" aria-pressed="${c.id===current}" aria-controls="chapter-title"><span class="chapter-mini">${chapterArt(c.id)}</span><span class="chapter-card-copy"><small>BAB ${String(c.id).padStart(2,'0')}</small><strong>${esc(c.title)}</strong><span class="chapter-card-meta">${c.sections.length} topik<i></i>${c.questions.length} soal${grade!==null?`<span class="chapter-score" aria-label="Nilai terakhir ${grade}">${grade}</span>`:''}</span></span></button>`}).join('')+`<button class="chapter-button chapter-mixed ${current==='mixed'?'active':''}" data-chapter="mixed" aria-pressed="${current==='mixed'}" aria-controls="chapter-title"><span class="chapter-mini">${chapterArt(7)}</span><span class="chapter-card-copy"><small>UJI KEMAMPUAN</small><strong>40 Soal Pilihan Ganda</strong><span class="chapter-card-meta">5 bab<i></i>diacak tiap sesi${mg!==null?`<span class="chapter-score" aria-label="Nilai terakhir ${mg}">${mg}</span>`:''}</span></span></button>`;
-}
-function headingArt(){const n=current==='mixed'?7:current;const f=FORMULAS[n-1];$('#formula-icon').outerHTML=icon(CHAPTER_ICONS[n-1],'formula-icon');$('.formula-icon').id='formula-icon';$('#formula-label').textContent=f[0];$('#formula-text').textContent=f[1]}
-function defaultOpen(){return true}
-function renderLessons(){
- observer?.disconnect();
- const c=chapter();
- $('#lesson-content').innerHTML=c.sections.map((s,i)=>`<section class="lesson-section" id="${s.id}" aria-labelledby="heading-${s.id}"><div class="section-heading"><span class="section-number">${s.number}</span><h3 id="heading-${s.id}">${esc(s.title)}</h3><span class="section-meta">${s.details.length} poin bahasan</span>${icon(CHAPTER_ICONS[c.id-1])}</div><div class="section-body">${visualHTML(s,current as number)}<details class="source-details detail-block"${defaultOpen()?" open":""}><summary>Baca detail ${icon('arrow-down')}</summary><div class="detail-content prose">${i===0?c.intro:''}${s.lead}${s.details.map(d=>`<details class="detail-block"${defaultOpen()?" open":""}><summary>${esc(d.title)}${icon("arrow-down")}</summary><div class="detail-content prose">${d.html}</div></details>`).join('')}</div></details></div></section>`).join('');initMathPlayers();
- if(c.id===3)$('#lesson-content').insertAdjacentHTML('beforeend',`<details class="lesson-summary detail-block"><summary>Ringkasan akhir</summary><div class="detail-content prose">${COURSE.summary}</div></details>`);
- $('#toc').innerHTML=c.sections.map((s,i)=>`<a href="#${s.id}" ${i===0?'class="active" aria-current="location"':''}><span>${s.number}</span>${esc(s.title)}</a>`).join('');
- readSet=new Set<string>();const rf0=$('#read-fill');if(rf0)rf0.style.width='0%';$('#chapter-intro').innerHTML='';$('#chapter-intro').hidden=true;$('.toc-panel').hidden=false;$<HTMLInputElement>('#search').disabled=false;$('.lesson-options').hidden=false;
- $('#topic-position').textContent='01 / '+String(c.sections.length).padStart(2,'0');
- observer=new IntersectionObserver(entries=>{const visible=entries.filter(e=>e.isIntersecting).sort((a,b)=>a.boundingClientRect.top-b.boundingClientRect.top);if(!visible.length)return;const id=visible[0].target.closest('.lesson-section').id;$$<HTMLAnchorElement>('#toc a').forEach(a=>{const active=a.hash==='#'+id;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current')});$('#topic-position').textContent=String(c.sections.findIndex(s=>s.id===id)+1).padStart(2,'0')+' / '+String(c.sections.length).padStart(2,'0');if(!readSet.has(id)){readSet.add(id);$(`#toc a[href="#${id}"]`)?.classList.add('read');const rf2=$('#read-fill');if(rf2)rf2.style.width=(readSet.size/c.sections.length*100)+'%'}},{rootMargin:'-100px 0px -60% 0px',threshold:0});
- $$('.section-heading').forEach(h=>observer.observe(h));updateDetailToggle();observeEntries();
-}
-function setChapter(value,scroll=true){
- const _k=value==='mixed'?'mixed':String(value);if(saved.sessions[_k]){delete saved.sessions[_k];save()}
- const next=value==='mixed'?'mixed':Number(value);if(next!=='mixed'&&!COURSE.chapters.some(c=>c.id===next))return;
- ++searchEpoch;++quizEpoch;++navigationEpoch;current=next;clearTimeout(searchTimer);$<HTMLInputElement>('#search').value='';$<HTMLButtonElement>('#search-clear').hidden=true;$('#search-empty').hidden=true;$('#search-status').textContent='';save();renderChapters();
- const mixed=current==='mixed',c=chapter();
- $('#chapter-kicker').innerHTML=`<span class="hero-chapter-label">${mixed?'LATIHAN CAMPURAN':'BAB '+String(c.id).padStart(2,'0')}</span>MATEMATIKA / XI`;
- $('#chapter-title').textContent=mixed?'Uji Kemampuan.':c.title+'.';$('#chapter-subtitle').textContent=mixed?'Teks Prosedur · Berita Inovasi · Berita Sejarah':c.subtitle;
- $('#example-english').textContent=mixed?'Baca setiap pernyataan, lalu pilih Benar atau Salah.':c.example;$('#example-english').lang='id';$('#example-meaning').textContent=mixed?'Setiap soal bernilai 2,5 poin · nilai maksimal 100.':c.translation;
- $('#hero-question-count').textContent=mixed?'40 soal · Benar/Salah':c.questions.length+' soal latihan';$('#material-number').textContent=mixed?'—':String(c.id).padStart(2,'0');$('#toolbar-sub').textContent=mixed?'':c.sections.length+' topik · '+c.sections.reduce((n,s)=>n+s.details.length,0)+' poin bahasan';
- $('.hero-actions .button').hidden=mixed;
- $('.hero-actions .hero-practice').hidden=false;
- updateHeroWords(mixed?4:c.id);
- headingArt();
- if(mixed){observer?.disconnect();$('.material-toolbar').hidden=true;$('.toc-panel').hidden=true;$('.lesson-options').hidden=true;$('#chapter-intro').hidden=true;$('#lesson-content').innerHTML='';$('.course-layout').classList.add('mixed-layout');$('#end-title').textContent='Uji Kemampuan';$<HTMLButtonElement>('#next-chapter').innerHTML='Kembali ke pilihan bab '+icon('arrow-up')}
- else{$('.material-toolbar').hidden=false;$('.course-layout').classList.remove('mixed-layout');renderLessons();$('#end-title').textContent=c.title;$<HTMLButtonElement>('#next-chapter').innerHTML=(c.id<3?'Bab berikutnya':'Latihan campuran')+' '+icon('arrow')}
- renderQuiz();
- if(scroll){$('.chapter-hero').scrollIntoView({behavior:reduced.matches?'instant':'smooth',block:'start'});$('#chapter-title').setAttribute('tabindex','-1');$('#chapter-title').focus({preventScroll:true})}
- motion($('.hero-copy'),[{opacity:0,transform:'translateY(14px)'},{opacity:1,transform:'translateY(0)'}],330);
- motion($('.hero-image'),[{opacity:.1,transform:'translateY(16px) scale(.96)'},{opacity:1,transform:'translateY(0) scale(1)'}],570);
- motion($('.scene-formula'),[{opacity:0,translate:'0 8px'},{opacity:1,translate:'0 0'}],390);
-}
-let searchEpoch=0;
-async function searchTopics(){
- if(current==='mixed')return;const epoch=++searchEpoch,key=sid(),term=$<HTMLInputElement>('#search').value.trim().toLocaleLowerCase('id'),c=chapter(),matches=new Set(c.sections.filter(s=>!term||s.search.includes(term)).map(s=>s.id));
- const before=new Map(),out=[];
- for(const section of $$('.lesson-section'))if(!section.hidden){const st=getComputedStyle(section);before.set(section.id,{rect:section.getBoundingClientRect(),opacity:st.opacity,transform:st.transform});if(!matches.has(section.id))out.push(exitElement(section));else if(exits.get(section)){const opacity=st.opacity,transform=st.transform;exits.get(section).cancel();motion(section,[{opacity,transform},{opacity:1,transform:'none'}],280)}}
- await Promise.all(out.map(x=>x.finished));if(epoch!==searchEpoch||sid()!==key){out.forEach(x=>x.animation?.cancel());return}
- for(const sec of c.sections){const node=$('#'+sec.id),visible=matches.has(sec.id);node.hidden=!visible;$(`#toc a[href="#${sec.id}"]`).hidden=!visible}
- out.forEach(x=>x.animation?.cancel());$('#chapter-intro').hidden=true;$('#search-empty').hidden=matches.size>0;$<HTMLButtonElement>('#search-clear').hidden=!$<HTMLInputElement>('#search').value;$('#search-status').textContent=term?`${matches.size} dari ${c.sections.length} topik cocok`:'';
- for(const sec of c.sections)if(matches.has(sec.id)){
-  const node=$('#'+sec.id),old=before.get(sec.id),rect=node.getBoundingClientRect();
-  if(!old||Math.abs(old.rect.top-rect.top)>1)motion(node,[{opacity:old?.opacity??0,transform:`translateY(${old?old.rect.top-rect.top:12}px)`},{opacity:1,transform:'none'}],350);
-  const source=node.querySelector<HTMLDetailsElement>('.source-details');if(term){const child=[...source.querySelectorAll<HTMLDetailsElement>('details')];child.forEach(d=>{if(d.textContent.toLocaleLowerCase('id').includes(term))d.open=true});animateDisclosure(source,true)}else if(!source.open)animateDisclosure(source,true);
- }
- if(!matches.size)motion($('#search-empty'),[{opacity:0,transform:'translateY(10px)'},{opacity:1,transform:'none'}],300);updateDetailToggle();observeEntries();
-}
-function updateDetailToggle(){const all=$$<HTMLDetailsElement>('.lesson-section:not([hidden]) .source-details'),opened=all.length&&all.every(d=>disclosureMotions.get(d)?.opening??d.open);$<HTMLButtonElement>('#detail-toggle').lastElementChild.textContent=opened?'Tutup semua detail':'Buka semua detail';$<HTMLButtonElement>('#detail-toggle').setAttribute('aria-expanded',String(!!opened));$<HTMLButtonElement>('#detail-toggle').hidden=all.length===0}
-function renderQuiz(){
- const s=session(),mixed=current==='mixed',count=mixed?40:chapter().questions.length;
- $('#quiz-title').textContent=mixed?'Uji Kemampuan.':'Latihan Bab '+String(current).padStart(2,'0')+'.';$('#quiz-count').textContent=count+(mixed?' soal · Pilihan ganda':' soal · Pilihan ganda');
- if(!s){$('#quiz-workspace').innerHTML=mixed?examStartHTML():`<div class="quiz-start"><div class="quiz-emblem" aria-hidden="true">${chapterArt(current as number)}</div><div class="quiz-start-copy"><h3>${count} soal. Siap mencoba?</h3><p>Pilih jawaban → cek nilai → lihat pembahasan.</p><div class="quiz-start-tags"><span>${icon('shuffle')}Urutan acak</span><span>${icon('check-circle')}Pembahasan tersedia</span></div></div><button class="button primary" id="quiz-start">Mulai latihan ${icon('arrow')}</button></div>`;observeEntries();return}
- const result=s.submitted?score(s):null;
- $('#quiz-workspace').innerHTML=`${result?resultHTML(result):''}<div class="quiz-session-header"><span>${s.submitted?'Jawaban sudah dikunci':'Pilih satu jawaban pada setiap nomor. Jawaban dapat diubah sebelum dikumpulkan.'}</span>${mixed&&!s.submitted?'<span class="q-legend"><b>A</b> 8 · <b>B</b> 8 · <b>C</b> 8 · <b>D</b> 8 · <b>E</b> 8</span>':''}<button data-restart>${icon('shuffle')}Acak ulang</button></div><div class="question-list">${s.order.map((id,i)=>questionHTML(Q.get(id),i,s)).join('')}</div>${s.submitted?`<div class="result-end"><a href="#quiz-result">Kembali ke hasil ↑</a><button class="button secondary" data-restart>${icon('shuffle')}Acak & coba lagi</button></div>`:`<div class="quiz-submit-bar"><div><p class="quiz-progress-copy" id="quiz-progress-text"></p><div class="quiz-progress-track" aria-hidden="true"><span></span></div></div><button class="button primary" id="quiz-submit">${mixed?'Kumpulkan Jawaban':'Cek jawaban'} ${icon('check-circle')}</button></div>`}`;
- if(!s.submitted)updateQuizProgress();observeEntries();
-}
-function resultHTML(r){return `<div class="quiz-result" id="quiz-result"><div class="score-ring" style="--score:${r.value}" aria-label="Nilai ${r.value} dari 100"><div><strong>${r.value}</strong><small>DARI 100</small></div></div><div class="result-copy"><span class="eyebrow">${current==='mixed'?'HASIL UJI KEMAMPUAN':'HASIL LATIHAN'}</span><h3 tabindex="-1" id="result-title">${r.correct} dari ${r.total} benar · nilai ${r.value}.</h3><div class="score-breakdown"><span>${r.correct} benar</span><span>${r.wrong} salah</span><span>${r.blank} kosong</span><span>${r.correct} × 2,5 = ${r.value} poin</span></div>${current==='mixed'?mixedBreakdown():''}<p>Buka pembahasan jika diperlukan.</p><span class="sr-only" role="status">Nilai ${r.value} dari 100. ${r.correct} benar, ${r.wrong} salah, ${r.blank} kosong.</span></div>${current==='mixed'?`<div class="study-tip"><b>SARAN BELAJAR</b>Perhatikan soal yang salah dan buka kembali langkah contoh pada topik terkait. Tulis ulang rumusnya, periksa satuan waktu pada bunga, syarat invers fungsi dan matriks, lalu kerjakan ulang soal serupa sampai langkahnya lancar.</div>`:''}<button class="button secondary" data-restart>${icon('shuffle')}${current==='mixed'?'Acak & Ulangi':'Coba lagi'}</button></div>`}
-function questionHTML(q: Question,i: number,s: QuizSession){
- const answer=s.answers[q.id],submitted=s.submitted,pgk=!!q.correctSet,bs=q.options.length===2;
- const selSet=new Set(answer?answer.split('|'):[]);
- const isRight=isRightAns(q,answer),blank=!answer;
- const kind=pgk?'<span class="q-kind">CENTANG SEMUA YANG BENAR</span>':q.text?'<span class="q-kind qk-text">BERBASIS TEKS</span>':'';
- const caLine=pgk?`<p class="correct-answer">Jawaban benar: <strong>${q.correctSet!.map(id=>'ABCD'[s.options[q.id].indexOf(id)]).join(' · ')}</strong></p>`:`<p class="correct-answer">Jawaban benar: <strong>${esc(q.options.find(o=>o.id===q.correct).text)}</strong></p>`;
- const feedback=submitted?`<div class="question-feedback"><span class="feedback-label ${blank?'blank':isRight?'':'wrong'}">${icon(isRight?'check-circle':blank?'quiz':'close')}${blank?'Tidak dijawab':isRight?'Jawaban benar':'Jawaban kurang tepat'}</span>${!isRight?caLine:''}<details class="feedback-detail detail-block"><summary>Lihat pembahasan ${icon('arrow-down')}</summary><div class="detail-content explanation prose">${q.explanation}</div></details></div>`:'';
- return `<article class="question-card" id="q-${q.id}" data-question="${q.id}"><div class="question-top"><span class="question-counter"><b>${String(i+1).padStart(2,'0')}</b> / ${s.order.length}</span><span class="question-id">${q.id}</span>${q.id.startsWith('UK')?`<span class="q-tag qt-g${q.group}">${GROUP_LABEL[q.group]}</span>${kind}<span class="q-points">2,5 POIN</span>`:''}</div>${q.text?`<div class="q-passage prose">${q.text}</div>`:''}<div class="question-prompt prose" id="prompt-${q.id}">${q.prompt}</div><fieldset class="question-options" aria-labelledby="prompt-${q.id}" ${submitted?'disabled':''}><legend>${pgk?'Centang semua pernyataan yang benar':'Pilihan jawaban soal '+String(i+1)}</legend>${s.options[q.id].map((oid,j)=>{const o=q.options.find(v=>v.id===oid),correct=submitted&&(pgk?q.correctSet!.includes(oid):oid===q.correct),wrong=submitted&&!pgk&&answer===oid&&!isRight,checked=pgk?selSet.has(oid):answer===oid;return `<label class="option ${correct?'is-correct':wrong?'is-wrong':''}"><input type="${pgk?'checkbox':'radio'}" name="answer-${q.id}" value="${oid}" data-answer="${q.id}" ${checked?'checked':''}><span class="option-letter${pgk||!bs?' letter-multi':''}" aria-hidden="true">${pgk||!bs?'ABCD'[j]:oid.endsWith('-B')?'B':'S'}</span><span class="option-text">${o.html}</span>${correct||wrong?`<span class="option-status" aria-label="${correct?'Jawaban benar':'Jawaban salah'}">${icon(correct?'check':'close')}</span>`:''}</label>`}).join('')}</fieldset>${feedback}</article>`;
-}
-function updateQuizProgress(){const s=session();if(!s||s.submitted)return;const n=s.order.filter(id=>s.answers[id]).length;$('#quiz-progress-text').innerHTML=`<strong>${n} / ${s.order.length}</strong> soal terjawab`;$('.quiz-progress-track>span').style.width=(n/s.order.length*100)+'%'}
-function askConfirm(title,text,accept='Lanjutkan',cancel='Batal'){
- if(confirmPending)return Promise.resolve(false);const d=$<HTMLDialogElement>('#confirm-dialog');$('#confirm-title').textContent=title;$('#confirm-description').textContent=text;$<HTMLButtonElement>('#confirm-accept').textContent=accept;$<HTMLButtonElement>('#confirm-cancel').textContent=cancel;d.showModal();$<HTMLButtonElement>('#confirm-cancel').focus();motion(d,[{opacity:0,transform:'translateY(14px) scale(.97)'},{opacity:1,transform:'translateY(0) scale(1)'}],250);return new Promise(resolve=>confirmPending=resolve);
-}
-async function resolveConfirm(value){if(!confirmPending||$<HTMLDialogElement>('#confirm-dialog').classList.contains('closing'))return;const d=$<HTMLDialogElement>('#confirm-dialog');d.classList.add('closing');const out=exitElement(d);await out.finished;out.animation?.cancel();d.close();d.classList.remove('closing');const resolve=confirmPending;confirmPending=null;resolve?.(value)}
-async function submitQuiz(){
- const key=sid(),s=session();if(!s||s.submitted||confirmPending)return;
- const blanks=s.order.filter(id=>!s.answers[id]).length;
- if(blanks&&!await askConfirm(`Masih ada ${blanks} soal belum dijawab.`,`Jawaban kosong bernilai 0. Setelah dikumpulkan, semua jawaban dikunci. Tetap kumpulkan sekarang?`,'Kumpulkan','Periksa lagi'))return;
- if(sid()!==key||session()!==s||s.submitted)return;const committed=await transitionQuiz(()=>{s.submitted=true;save();renderChapters();renderQuiz()});if(!committed||sid()!==key)return;$('#quiz-result').scrollIntoView({behavior:reduced.matches?'instant':'smooth',block:'start'});$('#result-title').focus({preventScroll:true});motion($('.score-ring'),[{opacity:.3,transform:'scale(.9)'},{opacity:1,transform:'scale(1)'}],400);
-}
-async function restartQuiz(){
- const key=sid(),s=session();if(confirmPending)return;
- if(s&&(s.submitted||Object.keys(s.answers).length)&&!await askConfirm('Mulai percobaan baru?',s.submitted?'Hasil dan jawaban percobaan ini akan diganti. Soal dan pilihan akan diacak kembali.':'Jawaban pada percobaan ini akan dihapus. Urutan soal dan pilihan akan diacak kembali.','Acak & mulai','Batal'))return;
- if(sid()!==key)return;const committed=await transitionQuiz(()=>{makeSession(key);renderChapters();renderQuiz()});if(!committed||sid()!==key)return;$('#latihan').scrollIntoView({behavior:reduced.matches?'instant':'smooth',block:'start'});$('.question-card input')?.focus({preventScroll:true});
-}
-$('#chapter-nav').addEventListener('click',e=>{const b=(e.target as HTMLElement).closest<HTMLElement>('button[data-chapter]');if(b)navigateChapter(b.dataset.chapter)});
-$<HTMLButtonElement>('#mixed-launch').onclick=()=>navigateChapter('mixed');$<HTMLButtonElement>('#next-chapter').onclick=()=>{if(current==='mixed'){$('#pilihan-bab').scrollIntoView({behavior:reduced.matches?'instant':'smooth'});return}navigateChapter(current<3?current+1:'mixed')};
-$<HTMLInputElement>('#search').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(searchTopics,100)});function clearSearch(){clearTimeout(searchTimer);$<HTMLInputElement>('#search').value='';searchTopics();$<HTMLInputElement>('#search').focus()}$<HTMLButtonElement>('#search-clear').onclick=clearSearch;$<HTMLButtonElement>('#search-reset').onclick=clearSearch;
-$<HTMLButtonElement>('#detail-toggle').onclick=()=>{const ds=$$<HTMLDetailsElement>('.lesson-section:not([hidden]) .source-details'),open=!ds.every(d=>disclosureMotions.get(d)?.opening??d.open);ds.forEach(d=>animateDisclosure(d,open));updateDetailToggle()};$('#lesson-content').addEventListener('toggle',updateDetailToggle,true);
-$('#quiz-workspace').addEventListener('change',e=>{const input=(e.target as HTMLElement).closest<HTMLInputElement>('input[data-answer]'),s=session();if(!input||s.submitted)return;const id=input.dataset.answer;if(!s.order.includes(id))return;if(input.type==='checkbox'){const picks=Array.from(document.querySelectorAll(`input[name="${input.name}"]:checked`)).map(v=>(v as HTMLInputElement).value);if(picks.length&&!picks.every(p=>s.options[id].includes(p)))return;if(picks.length)s.answers[id]=picks.sort().join('|');else delete s.answers[id];save();updateQuizProgress()}else if(s.options[id].includes(input.value)){s.answers[id]=input.value;save();updateQuizProgress()}});
-$('#quiz-workspace').addEventListener('click',e=>{if((e.target as HTMLElement).closest<HTMLElement>('#quiz-start')){startQuizFlow()}else if((e.target as HTMLElement).closest<HTMLElement>('#quiz-submit'))submitQuiz();else if((e.target as HTMLElement).closest<HTMLElement>('[data-restart]'))restartQuiz()});
-$<HTMLButtonElement>('#confirm-accept').onclick=()=>resolveConfirm(true);$<HTMLButtonElement>('#confirm-cancel').onclick=()=>resolveConfirm(false);$<HTMLDialogElement>('#confirm-dialog').addEventListener('cancel',e=>{e.preventDefault();resolveConfirm(false)});$<HTMLDialogElement>('#confirm-dialog').addEventListener('click',e=>{if(e.target===$<HTMLDialogElement>('#confirm-dialog')){const r=(e.target as HTMLElement).getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)resolveConfirm(false)}});
-$<HTMLButtonElement>('#back-top').onclick=()=>$('#pilihan-bab').scrollIntoView({behavior:reduced.matches?'instant':'smooth'});
-const sp=$('#scroll-progress');let spTick=false;
-function updateScrollProgress(){const h=document.documentElement;const p=h.scrollTop/Math.max(1,h.scrollHeight-h.clientHeight);sp.style.transform=`scaleX(${p})`}
-addEventListener('scroll',()=>{if(!spTick){spTick=true;requestAnimationFrame(()=>{updateScrollProgress();spTick=false})}},{passive:true});updateScrollProgress();
-document.addEventListener('keydown',e=>{if(e.key==='/'&&!e.ctrlKey&&!e.metaKey&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)&&!$<HTMLDialogElement>('#confirm-dialog').open&&current!=='mixed'){e.preventDefault();$<HTMLInputElement>('#search').focus();$('#materi').scrollIntoView({behavior:reduced.matches?'instant':'smooth',block:'start'})}if(e.key==='Escape'&&document.activeElement===$<HTMLInputElement>('#search')&&!$<HTMLDialogElement>('#confirm-dialog').open)clearSearch()});
-const entered=new WeakSet(),watched=new Set<Element>();
-const entranceObserver=new IntersectionObserver(entries=>{let i=0;for(const e of entries)if(e.isIntersecting){entranceObserver.unobserve(e.target);watched.delete(e.target);if(!e.target.isConnected||!e.target.getClientRects().length)continue;entered.add(e.target);e.target.classList.add('seen');motion(e.target,[{opacity:0,transform:'translateY(19px) scale(.985)'},{opacity:1,transform:'translateY(0) scale(1)'}],480,Math.min(i++*45,180));if(e.target.matches('.visual-lab'))e.target.querySelectorAll('.sentence-piece').forEach((piece,j)=>motion(piece,[{opacity:0,transform:'translateY(9px) scale(.96)'},{opacity:1,transform:'translateY(0) scale(1)'}],420,j*45))}},{threshold:.06,rootMargin:'0px 0px -15px 0px'});
-function observeEntries(){for(const n of watched)if(!n.isConnected){entranceObserver.unobserve(n);watched.delete(n)}if(reduced.matches)return;for(const n of $$('.visual-lab,.question-card,.quiz-start,.quiz-result,.chapter-button'))if(!entered.has(n)&&!watched.has(n)){watched.add(n);entranceObserver.observe(n)}}
-const exits=new WeakMap();
-function exitElement(el){
- if(!el||reduced.matches||!el.getClientRects().length)return{finished:Promise.resolve(),animation:null};
- const s=getComputedStyle(el),opacity=s.opacity,transform=s.transform;activeMotions.get(el)?.cancel();activeMotions.delete(el);exits.get(el)?.cancel();
- const a=el.animate([{opacity,transform},{opacity:0,transform:'translateY(-9px) scale(.985)'}],{duration:155,easing:'cubic-bezier(.4,0,1,1)',fill:'both'});exits.set(el,a);return{animation:a,finished:a.finished.catch(()=>{})};
-}
-function inView(el){const r=el.getBoundingClientRect();return r.bottom>80&&r.top<innerHeight&&r.height>0}
-let navigationEpoch=0,quizEpoch=0;
-async function navigateChapter(value){
- const n=value==='mixed'?'mixed':Number(value),epoch=++navigationEpoch;
- if(n===current){for(const el of [$('.hero-copy'),$('.hero-image'),$('.scene-formula'),...$$('.visual-lab').filter(inView)]){const style=getComputedStyle(el),opacity=style.opacity,transform=style.transform;exits.get(el)?.cancel();motion(el,[{opacity,transform},{opacity:1,transform:'none'}],250)}$('.chapter-hero').scrollIntoView({behavior:reduced.matches?'instant':'smooth'});return}
- const elements=[$('.hero-copy'),$('.hero-image'),$('.scene-formula'),...$$('.visual-lab').filter(inView).slice(0,2)].filter(Boolean),out=elements.map(exitElement);
- await Promise.all(out.map(x=>x.finished));if(epoch!==navigationEpoch){out.forEach(x=>x.animation?.cancel());return}
- out.forEach(x=>x.animation?.cancel());setChapter(n);observeEntries();
-}
-async function transitionQuiz(commit){const epoch=++quizEpoch,key=sid(),els=$$('#quiz-workspace .quiz-start,#quiz-workspace .question-card,#quiz-workspace .quiz-result,#quiz-workspace .quiz-submit-bar').filter(inView).slice(0,4),out=els.map(exitElement);await Promise.all(out.map(x=>x.finished));const valid=epoch===quizEpoch&&key===sid();if(valid)commit();out.forEach(x=>x.animation?.cancel());return valid}
-async function startQuizFlow(){if(!await transitionQuiz(()=>{makeSession();renderQuiz()}))return;$('#latihan').scrollIntoView({behavior:reduced.matches?'instant':'smooth',block:'start'});$('.question-card input')?.focus({preventScroll:true})}
-const disclosureMotions=new WeakMap();
-function animateDisclosure(d,opening){
- d.classList.toggle('is-open',opening);
- const content=d.querySelector(':scope > .detail-content'),previous=disclosureMotions.get(d),from=d.getBoundingClientRect().height;previous?.animation?.cancel();previous?.contentAnimation?.cancel();
- if(reduced.matches||!content){d.classList.toggle('is-open',opening);d.open=opening;d.style.height='';d.style.overflow='';disclosureMotions.delete(d);updateDetailToggle();return}
- d.open=true;d.style.height='';const full=d.getBoundingClientRect().height,target=opening?full:d.querySelector('summary').getBoundingClientRect().height+2;
- d.style.overflow='hidden';d.style.height=from+'px';
- const a=d.animate([{height:from+'px'},{height:target+'px'}],{duration:330,easing:'cubic-bezier(.22,1,.36,1)',fill:'both'});
- const ca=content.animate(opening?[{opacity:0,transform:'translateY(-6px)'},{opacity:1,transform:'translateY(0)'}]:[{opacity:getComputedStyle(content).opacity},{opacity:0}],{duration:opening?310:160,fill:'both'});
- const state={animation:a,contentAnimation:ca,opening};disclosureMotions.set(d,state);updateDetailToggle();
- a.finished.then(()=>{if(disclosureMotions.get(d)!==state)return;d.open=opening;d.style.height='';d.style.overflow='';a.cancel();ca.cancel();disclosureMotions.delete(d);updateDetailToggle()}).catch(()=>{});
-}
-$('#lesson-content').addEventListener('click',e=>{const summary=(e.target as HTMLElement).closest<HTMLElement>('summary');if(!summary)return;e.preventDefault();const d=summary.parentElement as HTMLDetailsElement;animateDisclosure(d,!(disclosureMotions.get(d)?.opening??d.open))});
-$('#quiz-workspace').addEventListener('click',e=>{const summary=(e.target as HTMLElement).closest<HTMLElement>('summary');if(!summary)return;e.preventDefault();const d=summary.parentElement as HTMLDetailsElement;animateDisclosure(d,!(disclosureMotions.get(d)?.opening??d.open))});
-$('#quiz-workspace').addEventListener('change',e=>{const el=(e.target as HTMLElement).closest<HTMLElement>('.option');if(!el)return;motion(el.querySelector('.option-letter'),[{transform:'scale(.75) rotate(-12deg)'},{transform:'scale(1.12) rotate(4deg)',offset:.6},{transform:'scale(1) rotate(0deg)'}],340)});
-let parallaxFrame=0;$('.hero-scene').addEventListener('pointermove',e=>{if(reduced.matches||e.pointerType!=='mouse')return;cancelAnimationFrame(parallaxFrame);parallaxFrame=requestAnimationFrame(()=>{const r=$('.hero-scene').getBoundingClientRect();$('.hero-scene').style.setProperty('--px',((e.clientX-r.left)/r.width-.5)*9+'px');$('.hero-scene').style.setProperty('--py',((e.clientY-r.top)/r.height-.5)*7+'px')})});$('.hero-scene').addEventListener('pointerleave',()=>{cancelAnimationFrame(parallaxFrame);$('.hero-scene').style.setProperty('--px','0px');$('.hero-scene').style.setProperty('--py','0px')});
+function home() {
+  return `<div class="view home">
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div class="hero-txt">
+        <span class="eyebrow reveal"><span class="dot"></span>Kelas XI &middot; Semester ganjil</span>
+        <h1 class="reveal">Materi <em>Matematika</em> Kelas XI</h1>
+        <p class="hero-lead reveal">Kelima bab sesuai kisi-kisi — bunga, anuitas, fungsi komposisi & invers, dan matriks — dengan contoh langkah demi langkah, gambar bantu, dan ${COURSE_STATS.soal} soal berpembahasan.</p>
+        <div class="hero-cta reveal">
+          <a class="btn btn-primary btn-lg" href="#/bab/1">${icon('play')} Mulai belajar</a>
+          <a class="btn btn-ghost btn-lg" href="#/latihan">${icon('shuffle')} Latihan campuran</a>
+        </div>
+        <ol class="steps reveal" aria-label="Urutan belajar">
+          <li><span class="n">1</span><span><b>Peta bab</b><small>Ringkasan tiap topik</small></span></li>
+          <li><span class="n">2</span><span><b>Materi</b><small>${COURSE_STATS.topik} topik</small></span></li>
+          <li><span class="n">3</span><span><b>Latihan</b><small>${COURSE_STATS.soal} soal</small></span></li>
+        </ol>
+      </div>
+      <div class="hero-art reveal">
+        <div class="frame">${lazyImg('./assets/hero.webp', 'Papan tulis dan buku catatan penuh rumus matematika dengan alat tulis dalam nuansa indigo', '', true)}</div>
+        <div class="stamp"><span>${icon('book')}</span><div><b>${COURSE_STATS.topik} topik</b><small>${COURSE_STATS.bab} bab lengkap</small></div></div>
+        <div class="stamp2"><span>${icon('target')}</span><div><b>${COURSE_STATS.soal} soal</b><small>dengan pembahasan</small></div></div>
+      </div>
+    </div>
+    <div class="wrap"><dl class="facts reveal">
+      <div><dt>${COURSE_STATS.bab}</dt><dd>Bab materi</dd></div>
+      <div><dt>${COURSE_STATS.topik}</dt><dd>Topik pembelajaran</dd></div>
+      <div><dt>${COURSE_STATS.soal}</dt><dd>Bank soal latihan</dd></div>
+    </dl></div>
+  </section>
 
-const HERO_WORDS: Record<number, [string,string,string][]> = {
- 1:[['RUMUS','B = M₀×i×n','tunggal'],['KONSEP','Majemuk','saldo'],['WAKTU','360 hari','basis']],
- 2:[['ANGSURAN','Tetap','anuitas'],['BUNGA','Menurun','tiap periode'],['POKOK','Meningkat','tiap periode']],
- 3:[['FUNGSI','Satu domain','satu hasil'],['UJI','Vertikal','grafik'],['DOMAIN','√(x−a)','x ≥ a']],
- 4:[['INVERS','Tukar','x dan y'],['SIFAT','f⁻¹∘g⁻¹','komposisi'],['SYARAT','Bijektif','wajib']],
- 5:[['MATRIKS','det','ad − bc'],['SINGULAR','det = 0','tanpa invers'],['INVERS','1/det','[d −b; −c a]']],
- 6:[['','',''],['','',''],['','','']],
- 7:[['SOAL','40','pilihan ganda'],['NILAI','2,5 poin','maksimal 100'],['MATERI','5 bab','diacak tiap sesi']]};
+  <section class="wrap sec">
+    <div class="sec-head reveal"><div><span class="eyebrow"><span class="dot"></span>Daftar materi</span><h2>Pilih bab</h2></div><span class="sec-note">Bab 1 sampai ${COURSE_STATS.bab}</span></div>
+    <div class="bab-grid">${chapters.map(c => babCard(c.id)).join('')}</div>
+  </section>
 
+  <section class="wrap sec">
+    <div class="sec-head reveal"><div><span class="eyebrow"><span class="dot"></span>Ada juga di sini</span><h2>Alat belajar</h2></div></div>
+    <div class="tools">
+      <a class="tool big t-violet reveal" href="#/bab/1/materi"><div><span class="ti">${icon('book')}</span><h3>Baca materi</h3><p>Papan pengerjaan langkah demi langkah: gambar bantu, rumus, tip, dan alasannya.</p></div><span class="arrow">${icon('arrow')}</span></a>
+      <a class="tool t-amber reveal" href="#/latihan"><div><span class="ti">${icon('shuffle')}</span><h3>Latihan campuran</h3><p>${QGROUPS.length} soal acak dari semua bab, langsung dikoreksi.</p></div><span class="arrow">${icon('arrow')}</span></a>
+      <a class="tool t-violet reveal" href="#/simulasi"><div><span class="ti">${icon('clock')}</span><h3>Simulasi ujian</h3><p>40 soal acak lintas bab, PGK dominan hitungan, waktu berjalan.</p></div><span class="arrow">${icon('arrow')}</span></a>
+      <a class="tool t-teal reveal" href="#/bab/1/latihan"><div><span class="ti">${icon('target')}</span><h3>Latihan per bab</h3><p>16 soal tiap bab langsung dikoreksi dengan pembahasan.</p></div><span class="arrow">${icon('arrow')}</span></a>
+      <a class="tool t-ink reveal" href="https://materi-pelajaran-kelas-xi-semester.vercel.app/" target="_blank" rel="noopener noreferrer"><div><span class="ti">${icon('external')}</span><h3>Semua mapel</h3><p>Website materi kelas XI semester 1 untuk pelajaran lainnya.</p></div><span class="arrow">${icon('arrow')}</span></a>
+      <a class="tool t-blue reveal" href="#/bab/5"><div><span class="ti">${icon('grid')}</span><h3>Lab matriks</h3><p>Hitung jumlah, selisih, kali, determinan, dan invers 2×2 & 3×3 langsung.</p></div><span class="arrow">${icon('arrow')}</span></a>
+    </div>
+  </section></div>`;
+}
 
-function updateHeroWords(n: number){const words=HERO_WORDS[n]||HERO_WORDS[1];['one','two','three'].forEach((cls,i)=>{const el=document.querySelector('.hero-word.word-'+cls) as HTMLElement|null;if(!el||!words[i])return;el.querySelector('small')!.textContent=words[i][0];el.querySelector('b')!.textContent=words[i][1];el.querySelector('span')!.textContent=words[i][2]})}
+/* =============================================================
+   BAB
+   ============================================================= */
+type Tab = 'ringkas' | 'materi' | 'latihan';
 
-/* ===== Math player v2 — Papan Pengerjaan, manual, warna simbol↔angka ===== */
-function inRangeM(spec: string,step: number): boolean{return spec.trim().split(/[\s,]+/).filter(Boolean).some(part=>{const i=part.indexOf(':');if(i<0)return Number(part)===step;const a=part.slice(0,i),b=part.slice(i+1);return (a===''||step>=Number(a))&&(b===''||step<=Number(b))})}
-const mpData=new Map<HTMLElement,TopicPlayer>();
-const mpStates=new Map<HTMLElement,{step:number;auto:number|null}>();
-function mpRender(root: HTMLElement){
- const st=mpStates.get(root),data=mpData.get(root);if(!st||!data)return;
- const s=st.step,n=data.rows.length;root.dataset.step=String(s);
- root.querySelector('.mp-position')!.textContent=s<0?'SOAL':s>=n?'HASIL':'LANGKAH '+(s+1)+' / '+n;
- const now=root.querySelector('.mp-rows-now')! as HTMLElement;
- const fin=root.querySelector('.mp-row-finish')! as HTMLElement;
- fin.hidden=s<n;
- if(s>=0)now.innerHTML=data.rows.slice(0,s+1).map((r,i)=>'<div class="mp-row step'+(r.colored?' colored':'')+(i===s?' new':'')+'"><span class="mp-row-label">'+String(i+1).padStart(2,'0')+'</span><div class="mp-math">'+r.math+'</div></div>').join('');
- else now.innerHTML='';
- const kicker=root.querySelector('.mp-kicker')!,title=root.querySelector('.mp-title')! as HTMLElement;
- const tip=root.querySelector('.mp-tip')! as HTMLElement,why=root.querySelector('.mp-why')! as HTMLElement;
- const wt=root.querySelector('.mp-why-toggle')! as HTMLButtonElement;
- const note=root.querySelector('.mp-manual-note')! as HTMLElement;
- note.hidden=s>=0;
- if(s<0){kicker.textContent='MULAI';title.textContent='Soal & rumus yang dipakai';tip.innerHTML='Samakan data soal dengan simbol pada rumus, lalu tekan <b>Langkah berikutnya</b>.';wt.hidden=true;why.hidden=true}
- else if(s>=n){kicker.textContent='SELESAI';title.textContent='Hasil akhir';tip.innerHTML=data.finishPlain||'Cocokkan hasil dengan yang ditanyakan soal.';wt.hidden=true;why.hidden=true}
- else{const r=data.rows[s];kicker.textContent='LANGKAH '+(s+1)+' / '+n;title.textContent=r.title;tip.textContent=r.tip;const w=r.why||'';wt.hidden=!w;wt.setAttribute('aria-expanded','false');why.hidden=true;if(w)why.textContent=w}
- for(const e of Array.from(root.querySelectorAll('.mp-scene [data-in],[data-in],[data-out],[data-on],[data-hl],[data-soft],[data-dim]')) as HTMLElement[]){
-  const dt=e.dataset;let show=true;
-  if(dt.in!==undefined&&s<Number(dt.in))show=false;
-  if(dt.out!==undefined&&s>=Number(dt.out))show=false;
-  if(dt.on!==undefined&&!inRangeM(dt.on,s))show=false;
-  if(dt.in!==undefined||dt.out!==undefined||dt.on!==undefined)e.classList.toggle('off',!show);
-  for(const k of ['hl','soft','dim'] as const)if(dt[k]!==undefined)e.classList.toggle(k,inRangeM(dt[k]!,s));
- }
- for(const b of Array.from(root.querySelectorAll('[data-mp-jump]')) as HTMLButtonElement[]){const v=Number(b.dataset.mpJump);b.classList.toggle('selected',v===s);b.classList.toggle('past',v<s);b.setAttribute('aria-pressed',String(v===s))}
- (root.querySelector('.mp-track i') as HTMLElement).style.transform='scaleX('+((s+1)/(n+1))+')';
- root.querySelector('.mp-state')!.textContent=s<0?'Menunggu dimulai — tekan Langkah berikutnya':s>=n?'Contoh selesai':'Langkah '+(s+1)+' dari '+n+' — manual';
- ($('[data-mp-prev]',root) as HTMLButtonElement).disabled=s<=-1;
- ($('[data-mp-next]',root) as HTMLButtonElement).disabled=s>=n;
- if(!reduced.matches){
-  const last=now.querySelector('.mp-row.new')as HTMLElement|null;
-  if(last){last.style.animation='none';void last.offsetWidth;last.style.animation='';}
-  const nb=$('.mp-narr-body',root)as HTMLElement;nb.style.animation='none';void nb.offsetWidth;nb.style.animation='';
- }
+function petaView(n: number) {
+  const ch = chapterById(n)!;
+  const tone = toneOf(n);
+  const terms = termsOf(ch);
+  return `<div class="rk t-${tone}">
+    <section class="inti-wrap reveal"><div class="inti-head"><span class="pill">${icon('zap')} Inti bab</span><span>Yang paling penting dari bab ${pad(n)}<b class="pk-done-sum">${ch.sections.filter(s => isDone(s.id)).length}/${ch.sections.length} ditandai</b></span></div>
+      <div class="inti">${ch.sections.map((s, i) => {
+        return `<article class="inti-card${isDone(s.id) ? ' done' : ''}"><span class="ic-done" aria-hidden="true">${icon('check')}</span><div class="inti-top"><span class="i">${icon(['spark', 'table', 'route', 'flip', 'grid'][i % 5])}</span><span class="k">${esc(s.number)}</span></div>
+          <h4>${esc(s.title)}</h4>
+          <p class="rk-gist">${esc(gistOf(s))}</p>
+          <a class="ic-go" href="${secHref(n, s.id)}">Baca topiknya ${icon('arrow')}</a>
+        </article>`;
+      }).join('')}</div>
+    </section>
+    ${terms.length ? `<section class="blk reveal"><header class="blk-h"><span class="hi">${icon('key')}</span><div><h3>Istilah kunci bab ${pad(n)}</h3><p>Makna singkat, sering keluar di soal.</p></div></header>
+      <div class="term-grid">${terms.map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div></section>` : ''}
+    ${n === 5 ? `<section class="blk reveal" id="lab"><header class="blk-h"><span class="hi">${icon('grid')}</span><div><h3>Lab matriks</h3><p>Masukkan angka sendiri dan lihat hasilnya — cara cepat menguji pemahaman.</p></div></header>
+      ${matrixLabHTML()}</section>` : ''}
+    <div class="rk-end reveal"><div><span class="eyebrow light">Lanjut</span><b>Baca materi atau langsung latihan</b><p>Materi lengkap berisi penjelasan, contoh, dan catatan penting.</p></div>
+    <div class="btns"><a class="btn btn-line" href="#/bab/${n}/materi">${icon('book')} Materi lengkap</a><a class="btn btn-primary" href="#/bab/${n}/latihan">${icon('target')} Latihan soal</a></div></div>
+  </div>`;
 }
-function mpStop(root: HTMLElement){const st=mpStates.get(root);if(st?.auto!==null&&st?.auto!==undefined){clearInterval(st.auto);st.auto=null;const b=$('[data-mp-auto]',root) as HTMLButtonElement;b.setAttribute('aria-pressed','false')}}
-function fitSceneTex(root: HTMLElement){
- const scales=new Map<SVGSVGElement,number>();
- root.querySelectorAll<SVGForeignObjectElement>('foreignObject[data-scene-tex]').forEach(fo=>{
-  const svg=fo.ownerSVGElement;if(!svg)return;
-  let scale=scales.get(svg);
-  if(scale===undefined){const r=svg.getBoundingClientRect();const vb=svg.viewBox.baseVal;scale=vb.width&&r.width?vb.width/r.width:0;scales.set(svg,scale)}
-  if(!scale)return;
-  const k=fo.querySelector('.katex') as HTMLElement|null;if(!k)return;
-  k.style.fontSize='14px';
-  const kr=k.getBoundingClientRect();if(!kr.width||!kr.height)return;
-  const fr=fo.getBoundingClientRect();
-  const f=parseFloat(getComputedStyle(k).fontSize);
-  const s=Math.min((fr.width-4*scale)/kr.width,(fr.height-4*scale)/kr.height,1.15);
-  k.style.fontSize=Math.max(6.5,Math.round(f*s*10)/10)+'px';
- });
+
+function chapterTabs(n: number, tab: Tab) {
+  const ch = chapterById(n)!;
+  const t = (k: Tab, num: number, label: string, small: string) =>
+    `<a href="${babHref(n, k)}" data-tab="${k}" aria-current="${tab === k}"><span class="st">${num}</span><span>${label}</span><small>${small}</small></a>`;
+  return `<nav class="tabs" id="ch-tabs" aria-label="Bagian bab">
+    ${t('ringkas', 1, 'Peta bab', 'alur & istilah')}
+    ${t('materi', 2, 'Materi', `${ch.sections.length} topik`)}
+    ${t('latihan', 3, 'Latihan', `${ch.questions.length} soal`)}
+  </nav>`;
 }
-function initMathPlayers(){
- for(const root of $$('.math-player') as HTMLElement[]){
-  const sec=COURSE.chapters.flatMap(c=>c.sections).find(x=>x.id===root.dataset.mp);
-  if(!sec?.player)continue;mpData.set(root,sec.player);mpStates.set(root,{step:-1,auto:null});mpRender(root);fitSceneTex(root);
- }
+
+function chapter(n: number, tab: Tab) {
+  const ch = chapterById(n); if (!ch) return notFound();
+  const tone = toneOf(n);
+  let body: string;
+  if (tab === 'materi') body = materiView(n);
+  else if (tab === 'latihan') body = quizView(String(n), `Latihan Bab ${pad(n)}`, tone, `${ch.questions.length} soal dari ${ch.sections.length} topik bab ini. Jawaban langsung dikoreksi dan diberi pembahasan.`);
+  else body = petaView(n);
+  onMount(() => { moveIndicator($('#ch-tabs'), 'a[aria-current="true"]', true); });
+  return `<div class="view t-${tone}" data-ch="${n}">
+  <div class="wrap">
+    <section class="ch-hero">
+      <div class="txt">
+        <nav class="crumbs" aria-label="Lokasi"><a href="#/">Beranda</a>${icon('arrow')}<span>Bab ${pad(n)}</span></nav>
+        <div class="bignum"><span class="tagno">Bab ${pad(n)}</span><span>${esc(ch.subtitle)}</span></div>
+        <h1>${esc(ch.title)}</h1>
+        <p class="tagline">${esc(plainIntro(ch))}</p>
+        <div class="ch-terms">${termsOf(ch).slice(0, 6).map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div>
+      </div>
+      <div class="art ch-art"><img src="${babImg(n)}" width="880" height="480" alt="Ilustrasi bab ${n}: ${esc(ch.subtitle)}" fetchpriority="high" decoding="async"></div>
+    </section>
+    ${chapterTabs(n, tab)}
+    <div id="ch-body">${body}</div>
+    <nav class="next-ch" aria-label="Halaman lain">
+      ${n > 1 ? `<a href="#/bab/${n - 1}"><small>${icon('back')} Bab sebelumnya</small><b>${esc(shortTitleOf(n - 1))}</b></a>` : `<a href="#/"><small>${icon('back')} Kembali</small><b>Halaman utama</b></a>`}
+      ${n < chapters.length ? `<a href="#/bab/${n + 1}"><small>Bab berikutnya ${icon('arrow')}</small><b>${esc(shortTitleOf(n + 1))}</b></a>` : `<a href="#/latihan"><small>Selesai semua bab ${icon('arrow')}</small><b>Latihan campuran</b></a>`}
+    </nav>
+  </div></div>`;
 }
-$('#lesson-content').addEventListener('click',e=>{
- const t=e.target as HTMLElement;const root=t.closest<HTMLElement>('[data-mp]');if(!root)return;
- const st=mpStates.get(root);if(!st)return;
- const total=Number(root.dataset.total);
- if(t.closest('[data-mp-next]')){mpStop(root);st.step=Math.min(total,st.step+1);mpRender(root)}
- else if(t.closest('[data-mp-prev]')){mpStop(root);st.step=Math.max(-1,st.step-1);mpRender(root)}
- else if(t.closest('[data-mp-reset]')){mpStop(root);st.step=-1;mpRender(root);
-  if(!reduced.matches){const sc=root.querySelector('.mp-scene')as HTMLElement;sc.style.transition='opacity .25s';sc.style.opacity='.25';setTimeout(()=>{mpRender(root);sc.style.opacity='';sc.style.transition=''},260)}
-  root.scrollIntoView({behavior:reduced.matches?'auto':'smooth',block:'start'})}
- else if(t.closest('[data-mp-auto]')){const b=t.closest<HTMLButtonElement>('[data-mp-auto]')!;
-  if(st.auto!==null){mpStop(root)}else{b.setAttribute('aria-pressed','true');st.auto=window.setInterval(()=>{if(st.step>=total){mpStop(root)}else{st.step++;mpRender(root)}},5600);st.step++;mpRender(root)}}
- else if(t.closest('[data-mp-why]')){const wt=t.closest<HTMLButtonElement>('[data-mp-why]')!;const ex=wt.getAttribute('aria-expanded')==='true';wt.setAttribute('aria-expanded',String(!ex));(root.querySelector('.mp-why') as HTMLElement).hidden=ex}
- else{const j=t.closest<HTMLElement>('[data-mp-jump]');if(j){mpStop(root);st.step=Number(j.dataset.mpJump);mpRender(root)}}
+
+function mixedPage() {
+  return `<div class="view t-amber"><div class="wrap">
+    <section class="ch-hero slim">
+      <div class="txt">
+        <nav class="crumbs" aria-label="Lokasi"><a href="#/">Beranda</a>${icon('arrow')}<span>Latihan campuran</span></nav>
+        <div class="bignum"><span class="tagno">Latihan</span><span>Semua bab</span></div>
+        <h1>Latihan campuran</h1>
+        <p class="tagline">${QGROUPS.length} soal acak, satu dari setiap bab. Cara cepat menguji seluruh materi semester ini.</p>
+      </div>
+      <div class="art ch-art"><img src="${babImg(QGROUPS.length)}" width="880" height="480" alt="Ilustrasi latihan campuran" fetchpriority="high" decoding="async"></div>
+    </section>
+    ${quizView('mixed', `${QGROUPS.length} soal · ${QGROUPS.length} bab`, 'amber', 'Satu soal dari setiap bab dengan urutan acak. Cocok untuk mengulang seluruh materi sebelum ulangan.')}
+  </div></div>`;
+}
+
+function simulasiPage() {
+  const secs = chapters.flatMap(c => c.sections);
+  const done = secs.filter(s2 => isDone(s2.id)).length;
+  const total = secs.length;
+  const unlocked = done >= total;
+  const tukBlock = unlocked
+    ? `${quizView('tuk', 'TUK · 40 soal resmi modul', 'green', 'Test Uji Kemampuan: 20 pilihan ganda, 10 kompleks, 10 benar-salah — urutan sesuai modul. Waktu berjalan, progres tersimpan.')}`
+    : `<div class="tuk-lock">
+        <div class="tuk-lock-head">${icon('lock')}<b>Test Uji Kemampuan</b></div>
+        <p>Terbuka setelah semua ${total} topik ditandai <b>selesai</b> di halaman materi. Buka tiap akhir topik, tandai selesai, lalu kembali ke sini.</p>
+        <div class="tuk-bar"><i style="width:${Math.round(done / total * 100)}%"></i></div>
+        <span class="tuk-count"><b>${done}</b>/${total} topik selesai</span>
+      </div>`;
+  return `<div class="view t-amber"><div class="wrap">
+    <section class="ch-hero slim">
+      <div class="txt">
+        <nav class="crumbs" aria-label="Lokasi"><a href="#/">Beranda</a>${icon('arrow')}<span>Simulasi ujian</span></nav>
+        <div class="bignum"><span class="tagno">Simulasi</span><span>Semua bab</span></div>
+        <h1>Simulasi ujian</h1>
+        <p class="tagline">40 soal diacak dari seluruh ${QGROUPS.length} bab — PGK-nya didominasi soal hitungan. Waktu berjalan, skor muncul di akhir.</p>
+        <div class="sim-rules">
+          <div>${icon('shuffle')}<span><b>40 soal acak</b> — tersebar merata di semua bab, komposisi baru tiap sesi</span></div>
+          <div>${icon('target')}<span><b>PG + PGK hitungan</b> — PGK bernilai sebagian, koreksi otomatis</span></div>
+          <div>${icon('clock')}<span><b>Waktu berjalan</b> — durasi dicatat dan tampil di hasil</span></div>
+          <div>${icon('repeat')}<span><b>Progres tersimpan</b> — reload kapan saja; selesai dinilai, sesi mulai baru</span></div>
+        </div>
+      </div>
+      <div class="art ch-art"><img src="${babImg(QGROUPS.length)}" width="880" height="480" alt="Ilustrasi simulasi ujian" fetchpriority="high" decoding="async"></div>
+    </section>
+    <div class="tuk-sep"><span>TES UJI KEMAMPUAN · AKHIR SEMUA MATERI</span></div>
+    ${tukBlock}
+    <div class="tuk-sep"><span>ATAU · LATIHAN ACAK</span></div>
+    ${quizView('simulasi', '40 soal · semua bab', 'amber', 'Ujian simulasi: 40 soal hitungan lintas bab. Kerjakan sekali jalan — skor, durasi, dan pembahasan muncul di akhir.')}
+  </div></div>`;
+}
+
+function notFound() {
+  return `<div class="view"><div class="wrap" style="padding:90px 0;text-align:center"><h1 style="font:500 42px/1.2 var(--serif)">Halaman tidak ditemukan</h1><p style="margin:14px 0 26px;color:var(--ink-2)">Coba buka halaman utama.</p><a class="btn btn-primary" href="#/">${icon('home')} Beranda</a></div></div>`;
+}
+
+/* =============================================================
+   ROUTER
+   ============================================================= */
+let io: IntersectionObserver | null = null;
+let lastPath = '';
+let lastCh = 0;
+
+function parse() {
+  const h = location.hash || '#/';
+  return h.replace(/^#\/?/, '').split('/').filter(Boolean);
+}
+
+function pageHTML(parts: string[]) {
+  if (!parts.length) return home();
+  if (parts[0] === 'bab') {
+    const n = Number(parts[1]);
+    const tab = (parts[2] as Tab) || 'ringkas';
+    if (!chapterById(n) || !['ringkas', 'materi', 'latihan'].includes(tab)) return notFound();
+    return chapter(n, tab);
+  }
+  if (parts[0] === 'latihan') return mixedPage();
+  if (parts[0] === 'simulasi') return simulasiPage();
+  return notFound();
+}
+
+function afterRender(root: ParentNode, animateReveal: boolean) {
+  initHScroll(root); initLazy(root);
+  if ($('.rd')) onDispose(mountReader());
+  if ($('.mx-lab')) mountLab();
+  observe(animateReveal);
+  const run = mounts; mounts = []; run.forEach(f => f());
+}
+
+function render() {
+  const parts = parse();
+  if (parts[0] === 'bab' && parts[1]) ctxBab = Number(parts[1]) || 1;
+  const path = parts.slice(0, 3).join('/');
+  const changed = path !== lastPath;
+  const ch = parts[0] === 'bab' && parts[1] ? Number(parts[1]) : 0;
+  const tab = ((parts[2] as Tab) || 'ringkas');
+  const target = parts[0] === 'bab' && parts[3] ? 's-' + parts[3] : '';
+
+  // pindah tab di bab yang sama: ganti isi saja
+  if (changed && ch && ch === lastCh && $('#ch-body') && ['ringkas', 'materi', 'latihan'].includes(tab)) {
+    resetQuiz(); lastPath = path;
+    disposers.forEach(f => f()); disposers = [];
+    $$<HTMLAnchorElement>('#ch-tabs a').forEach(a => a.setAttribute('aria-current', String(a.dataset.tab === tab)));
+    moveIndicator($('#ch-tabs'), 'a[aria-current="true"]');
+    const body = $('#ch-body')!;
+    body.innerHTML = chapterBody(ch, tab);
+    body.classList.remove('swap'); void body.offsetWidth; body.classList.add('swap');
+    gcBars(); afterRender(body, false); drawNav();
+    const tabs = $('#ch-tabs')!;
+    if (target) requestAnimationFrame(() => { const el = document.getElementById(target); if (el) scrollToEl(el); });
+    else if (tabs.getBoundingClientRect().top < 0 || scrollY > tabs.offsetTop) smoothScrollTo(tabs.offsetTop - 80, 600);
+    return;
+  }
+  if (!changed && target) { const el = document.getElementById(target); if (el) { scrollToEl(el); return; } }
+
+  const swap = () => {
+    if (changed) resetQuiz();
+    lastPath = path; lastCh = ch;
+    disposers.forEach(f => f()); disposers = []; mounts = [];
+    app.innerHTML = pageHTML(parts);
+    gcBars();
+    drawNav();
+    if (target) requestAnimationFrame(() => { const el = document.getElementById(target); if (el) scrollTo({ top: el.getBoundingClientRect().top + scrollY - 90 - (parseFloat(getComputedStyle(el).getPropertyValue('--scroll-extra')) || 0), behavior: 'auto' }); });
+    else if (changed) scrollTo({ top: 0, behavior: 'auto' });
+    afterRender(app, changed);
+    updateBars();
+  };
+  const vt = (document as any).startViewTransition;
+  if (changed && vt && !reduced() && lastPath !== '') { const t = vt.call(document, swap); t.ready?.catch(() => {}); t.finished?.catch(() => {}); }
+  else swap();
+
+  const title = parts[0] === 'bab' ? ({ ringkas: 'Peta bab', materi: 'Materi', latihan: 'Latihan' } as Record<string, string>)[parts[2]] ?? 'Peta bab' : parts[0] === 'latihan' ? 'Latihan campuran' : parts[0] === 'simulasi' ? 'Simulasi ujian' : '';
+  document.title = (title ? title + ' · ' : '') + (ch ? `Bab ${pad(ch)} ${shortTitleOf(ch)} · ` : '') + 'Matematika Kelas XI';
+}
+function chapterBody(ch: number, tab: Tab) {
+  if (tab === 'materi') return materiView(ch);
+  if (tab === 'latihan') return quizView(String(ch), `Latihan Bab ${pad(ch)}`, toneOf(ch), `${chapterById(ch)!.questions.length} soal dari ${chapterById(ch)!.sections.length} topik bab ini. Jawaban langsung dikoreksi dan diberi pembahasan.`);
+  return petaView(ch);
+}
+
+function observe(animate: boolean) {
+  io?.disconnect();
+  const els = $$('.reveal:not(.in)');
+  if (!animate || reduced()) { els.forEach(e => e.classList.add('in')); }
+  else {
+    io = new IntersectionObserver(es => {
+      let k = 0;
+      es.filter(e => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top || a.boundingClientRect.left - b.boundingClientRect.left)
+        .forEach(e => { (e.target as HTMLElement).style.setProperty('--d', String(Math.min(k++, 6))); e.target.classList.add('in'); io!.unobserve(e.target); });
+    }, { rootMargin: '0px 0px -6% 0px', threshold: 0.01 });
+    els.forEach(el => io!.observe(el));
+  }
+}
+
+/* =============================================================
+   CARI (palette)
+   ============================================================= */
+interface Hit { q: string; title: string; sub: string; group: string; href: string; icon: string; tone: string }
+interface PRow { g?: string; h?: Hit; k?: number }
+let INDEX: Hit[] = [];
+function buildIndex() {
+  INDEX = [];
+  for (const c of chapters) {
+    INDEX.push({ q: norm(`bab ${c.id} ${c.title} ${c.subtitle} ${SHORT[c.id] ?? ''}`), title: `Bab ${pad(c.id)} · ${shortTitleOf(c.id)}`, sub: plain(c.title), group: 'Bab', href: babHref(c.id), icon: ['spark', 'table', 'route', 'flip', 'grid'][c.id - 1] ?? 'book', tone: toneOf(c.id) });
+    for (const s of c.sections) {
+      INDEX.push({ q: norm(`${s.number} ${s.title} ${s.search} ${plain(s.lead)}`), title: s.title, sub: `Bab ${pad(c.id)} · Topik ${s.number}`, group: 'Topik', href: secHref(c.id, s.id), icon: 'book', tone: toneOf(c.id) });
+    }
+  }
+  INDEX.push({ q: 'latihan campuran acak semua bab', title: 'Latihan campuran', sub: '10 soal acak dari semua bab', group: 'Halaman', href: '#/latihan', icon: 'shuffle', tone: 'amber' });
+  INDEX.push({ q: 'simulasi ujian 40 soal acak hitungan waktu', title: 'Simulasi ujian', sub: '40 soal acak lintas bab, waktu berjalan', group: 'Halaman', href: '#/simulasi', icon: 'clock', tone: 'violet' });
+  INDEX.push({ q: 'test uji kemampuan tuk 40 soal modul akhir', title: 'Test Uji Kemampuan', sub: '40 soal resmi modul — terbuka setelah semua topik selesai', group: 'Halaman', href: '#/simulasi', icon: 'target', tone: 'green' });
+  INDEX.push({ q: 'peta bab ringkas inti istilah', title: 'Peta bab', sub: 'Alur dan istilah kunci tiap bab', group: 'Halaman', href: '#/bab/1', icon: 'layers', tone: 'green' });
+}
+const SHORT: Record<number, string> = { 1: 'bunga tunggal majemuk modal suku bunga periode tabungan', 2: 'anuitas cicilan pokok bunga tabel pelunasan kredit', 3: 'relasi fungsi domain range komposisi fog gof pecahan', 4: 'invers fungsi linear pecahan akar komposisi mirror', 5: 'matriks ordo transpose penjumlahan perkalian determinan invers sarrus kofaktor' };
+const hl = (text: string, terms: string[]) => {
+  let s = esc(text);
+  terms.forEach(t => { if (t.length > 1) s = s.replace(new RegExp(`(${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi'), '<mark>$1</mark>'); });
+  return s;
+};
+function openSearch() {
+  if (!INDEX.length) buildIndex();
+  if ($('.pal-back')) return;
+  const back = document.createElement('div'); back.className = 'pal-back';
+  back.innerHTML = `<div class="pal" role="dialog" aria-modal="true" aria-label="Cari materi"><div class="pal-in">${icon('search')}<input id="pal-q" placeholder="Cari topik, istilah, atau bab" autocomplete="off"><kbd>Esc</kbd></div><div class="pal-res cs-host"><div class="pal-view" id="pal-res"></div></div><div class="pal-foot"><span id="pal-count"></span><span><kbd>Enter</kbd> buka</span></div></div>`;
+  document.body.append(back);
+  requestAnimationFrame(() => back.classList.add('in'));
+  const input = $<HTMLInputElement>('#pal-q')!; const res = $('#pal-res')!;
+  let rows: PRow[] = []; let hitIdx: number[] = []; let sel = 0; let terms: string[] = [];
+  const renderRow = (r: PRow, i: number) => 'g' in r
+    ? `<div class="pal-group">${r.g}</div>`
+    : `<a href="${r.h!.href}" class="t-${r.h!.tone}${hitIdx[sel] === i ? ' sel' : ''}"><span class="pi">${icon(r.h!.icon)}</span><span><b>${hl(r.h!.title, terms)}</b><small>${hl(r.h!.sub, terms)}</small></span></a>`;
+  const list = new VList<PRow>({ host: res, scroller: res, items: [], render: renderRow, estimate: r => ('g' in r ? 30 : 58), overscan: 240 });
+  attachScrollbar(res, 'y');
+  const mark = () => { res.querySelectorAll('a.sel').forEach(a => a.classList.remove('sel')); list.el(hitIdx[sel])?.classList.add('sel'); };
+  const run = () => {
+    const raw = input.value.trim(); terms = norm(raw).split(/\s+/).filter(Boolean);
+    let hits: Hit[];
+    if (!terms.length) hits = INDEX.filter(x => x.group === 'Bab' || x.group === 'Halaman');
+    else hits = INDEX.map(x => { let sc = 0; for (const t of terms) { if (!x.q.includes(t)) return null; sc += norm(x.title).includes(t) ? 3 : 1; } return { x, sc }; }).filter(Boolean).sort((a, b) => b!.sc - a!.sc).map(o => o!.x);
+    const groups = new Map<string, Hit[]>(); hits.forEach(x => { if (!groups.has(x.group)) groups.set(x.group, []); groups.get(x.group)!.push(x); });
+    rows = []; hitIdx = []; let k = 0;
+    groups.forEach((arr, g) => { rows.push({ g }); arr.forEach(h => { hitIdx.push(rows.length); rows.push({ h, k: k++ }); }); });
+    sel = 0; res.scrollTop = 0;
+    $('#pal-count')!.textContent = terms.length ? `${hits.length} hasil` : 'Ketik untuk mencari';
+    if (!hits.length) { list.setItems([]); res.innerHTML = `<div class="pal-empty">Tidak ada hasil untuk &ldquo;${esc(raw)}&rdquo;. Coba <b>komposisi</b>, <b>anuitas</b>, atau <b>Sarrus</b>.</div>`; return; }
+    if (!res.contains(list.spacer)) { res.innerHTML = ''; res.append(list.spacer); }
+    list.setItems(rows); updateBars();
+  };
+  const close = () => { list.destroy(); back.classList.remove('in'); back.classList.add('out'); setTimeout(() => back.remove(), reduced() ? 0 : 220); gcBars(); };
+  input.addEventListener('input', run);
+  input.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (!hitIdx.length) return; sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + hitIdx.length) % hitIdx.length; list.reveal(hitIdx[sel]); mark(); }
+    if (e.key === 'Enter') { e.preventDefault(); const r = rows[hitIdx[sel]]; if (r && 'h' in r) { location.hash = r.h!.href; close(); } }
+    if (e.key === 'Escape') close();
+  });
+  back.addEventListener('click', e => { if (e.target === back || (e.target as HTMLElement).closest('a')) close(); });
+  run(); input.focus();
+}
+
+/* =============================================================
+   EVENTS
+   ============================================================= */
+document.addEventListener('click', e => {
+  const el = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act!;
+  if (quizClick(act, el)) return;
+  if (readerClick(act, el)) return;
 });
-document.addEventListener('visibilitychange',()=>{if(document.hidden)for(const root of mpStates.keys())mpStop(root)});
 
-fillIcons();setChapter(current,false);save();document.fonts.ready.then(()=>{motion($('.collection-heading'),[{opacity:.5,transform:'translateY(9px)'},{opacity:1,transform:'translateY(0)'}],400)});
+document.addEventListener('keydown', e => {
+  const typing = /INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement).tagName);
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openSearch(); return; }
+  if (typing) return;
+  if (e.key === '/') { e.preventDefault(); openSearch(); return; }
+});
+
+$('#open-search')!.addEventListener('click', openSearch);
+$('#theme')!.addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  const apply = () => { document.documentElement.dataset.theme = next; prefs.theme = next; savePrefs(); drawTheme(); };
+  const vt = (document as any).startViewTransition;
+  if (vt && !reduced()) { document.documentElement.classList.add('theme-vt'); const t = vt.call(document, apply); t.ready?.catch(() => {}); t.finished.catch(() => {}).finally(() => document.documentElement.classList.remove('theme-vt')); } else apply();
+});
+let navScrolled = false;
+addEventListener('scroll', () => {
+  const s = scrollY > 8;
+  if (s !== navScrolled) { navScrolled = s; $('.nav')?.classList.toggle('scrolled', s); }
+}, { passive: true });
+addEventListener('resize', () => { moveIndicator($('#nav-links'), 'a[aria-current]', true); moveIndicator($('#tabbar'), 'a[aria-current]', true); moveIndicator($('#ch-tabs'), 'a[aria-current="true"]', true); });
+addEventListener('hashchange', () => render());
+document.fonts?.ready.then(() => { moveIndicator($('#nav-links'), 'a[aria-current]', true); moveIndicator($('#ch-tabs'), 'a[aria-current="true"]', true); updateBars(); });
+
+hydrateIcons();
+drawTheme();
+applyFs();
+initPageScrollbar();
+render();

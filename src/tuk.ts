@@ -1,0 +1,136 @@
+export interface TukOption { id: string; html: string; text: string }
+export interface TukQuestion { id: string; chapter: number; group: number; prompt: string; options: TukOption[]; correct: string; type?: 'multi' | 'tf'; explanation: string }
+export const TUK_MATERI: Record<number, string> = { 1: 'Hitung Keuangan', 3: 'Fungsi Komposisi', 4: 'Fungsi Invers', 5: 'Matriks' };
+
+const o = (id: string, text: string): TukOption => ({ id, html: `<p>${text}</p>`, text });
+const pg = (id: string, group: number, prompt: string, opts: string[], ci: number, expl: string): TukQuestion =>
+  ({ id, chapter: group, group, prompt, options: opts.map((t, i) => o(`${id}-${'ABCDE'[i]}`, t)), correct: `${id}-${'ABCDE'[ci]}`, explanation: expl });
+const pgk = (id: string, group: number, prompt: string, opts: string[], keys: number[], expl: string): TukQuestion =>
+  ({ id, chapter: group, group, prompt, options: opts.map((t, i) => o(`${id}-${'ABCDE'[i]}`, t)), correct: keys.map(k => `${id}-${'ABCDE'[k]}`).join(','), type: 'multi', explanation: expl });
+const bs = (id: string, group: number, prompt: string, benar: boolean, expl: string): TukQuestion =>
+  ({ id, chapter: group, group, prompt, options: [o(`${id}-B`, 'Benar'), o(`${id}-S`, 'Salah')], correct: benar ? `${id}-B` : `${id}-S`, type: 'tf', explanation: expl });
+
+/* Test Uji Kemampuan — 40 soal dari modul (kunci disusun ulang & diverifikasi). */
+export const TUK: TukQuestion[] = [
+  /* ==== Hitung Keuangan ==== */
+  pg('T1', 1, 'Bunga yang dihitung berdasarkan modal awal saja selama periode peminjaman atau investasi disebut …',
+    ['Bunga majemuk', 'Bunga tunggal', 'Bunga efektif', 'Bunga anuitas', 'Bunga berbunga'], 1,
+    'Bunga tunggal: dasar hitungnya modal awal, bukan saldo berjalan.'),
+  pg('T2', 1, 'Rina menabung Rp5.000.000,00 di sebuah koperasi dengan bunga tunggal 6% per tahun. Besar bunga yang diperoleh setelah 2 tahun adalah …',
+    ['Rp300.000,00', 'Rp400.000,00', 'Rp500.000,00', 'Rp600.000,00', 'Rp700.000,00'], 3,
+    'B = 5.000.000 × 6% × 2 = Rp600.000,00.'),
+  pg('T3', 1, 'Andi meminjam Rp8.000.000,00 dengan bunga tunggal 10% per tahun selama 6 bulan. Jumlah uang yang harus dikembalikan Andi adalah …',
+    ['Rp8.200.000,00', 'Rp8.300.000,00', 'Rp8.400.000,00', 'Rp8.500.000,00', 'Rp8.800.000,00'], 2,
+    'B = 8.000.000 × 10% × 6/12 = Rp400.000; total 8.400.000.'),
+  pg('T4', 1, 'Modal Rp10.000.000,00 diinvestasikan dengan bunga majemuk 10% per tahun. Jumlah modal setelah 2 tahun adalah …',
+    ['Rp11.000.000,00', 'Rp11.100.000,00', 'Rp12.000.000,00', 'Rp12.100.000,00', 'Rp12.200.000,00'], 3,
+    'M₂ = 10.000.000 × 1,1² = Rp12.100.000,00.'),
+  pgk('T21', 1, 'Pernyataan berikut yang benar mengenai bunga tunggal adalah …',
+    ['Bunga dihitung berdasarkan modal awal.', 'Besar bunga setiap periode dengan suku bunga tetap adalah sama.', 'Bunga setiap periode ditambahkan ke modal untuk menghitung bunga periode berikutnya.', 'Jumlah bunga berbanding lurus dengan lama waktu investasi.', 'Bunga tunggal selalu lebih besar daripada bunga majemuk.'], [0, 1, 3],
+    'C itu ciri bunga majemuk; E keliru — majemuk justru bisa lebih besar.'),
+  pgk('T22', 1, 'Modal Rp2.000.000,00 disimpan dengan bunga majemuk 10% per tahun. Pernyataan yang benar adalah …',
+    ['Modal setelah tahun pertama Rp2.200.000,00.', 'Bunga tahun kedua sebesar Rp200.000,00.', 'Modal setelah tahun kedua Rp2.420.000,00.', 'Bunga tahun kedua sebesar Rp220.000,00.', 'Modal setelah tahun kedua Rp2.400.000,00.'], [0, 2, 3],
+    'Bunga tahun kedua dihitung dari Rp2.200.000 → Rp220.000; modal akhir Rp2.420.000.'),
+  bs('T31', 1, 'Modal Rp4.000.000,00 dengan bunga tunggal 5% per tahun selama 2 tahun akan menghasilkan bunga Rp400.000,00.', true,
+    'B = 4.000.000 × 5% × 2 = Rp400.000.'),
+  bs('T32', 1, 'Dalam bunga majemuk, bunga pada periode berikutnya dihitung berdasarkan modal awal saja.', false,
+    'Majemuk dihitung dari saldo terkini; modal awal saja itu bunga tunggal.'),
+
+  /* ==== Fungsi Komposisi ==== */
+  pg('T5', 3, 'Jika f(x) = 2x + 3 dan g(x) = x − 1, maka (f ∘ g)(x) adalah …',
+    ['2x + 1', '2x + 2', '2x + 3', '2x + 4', '2x + 5'], 0,
+    '(f ∘ g)(x) = 2(x − 1) + 3 = 2x + 1.'),
+  pg('T6', 3, 'Diketahui f(x) = x² + 1 dan g(x) = 2x. Nilai (f ∘ g)(2) adalah …',
+    ['9', '12', '15', '16', '17'], 4,
+    'g(2) = 4, lalu f(4) = 16 + 1 = 17.'),
+  pg('T7', 3, 'Diketahui f(x) = 3x − 2 dan g(x) = x + 4. Hasil (g ∘ f)(x) adalah …',
+    ['3x − 6', '3x + 2', '3x + 4', '3x + 6', '3x + 8'], 1,
+    '(g ∘ f)(x) = (3x − 2) + 4 = 3x + 2.'),
+  pg('T8', 3, 'Diketahui f(x) = 2x + 1 dan g(x) = x². Nilai (g ∘ f)(1) adalah …',
+    ['4', '6', '8', '9', '16'], 3,
+    'f(1) = 3, lalu g(3) = 9.'),
+  pgk('T23', 3, 'Diketahui f(x) = 2x + 3 dan g(x) = x − 1. Pernyataan yang benar adalah …',
+    ['(f ∘ g)(x) = 2x + 1.', '(g ∘ f)(x) = 2x + 2.', '(f ∘ g)(2) = 5.', '(g ∘ f)(2) = 6.', '(f ∘ g)(x) selalu sama dengan (g ∘ f)(x).'], [0, 1, 2, 3],
+    '(f ∘ g) = 2x + 1 dan (g ∘ f) = 2x + 2 — keduanya benar beserta nilainya; E salah karena tidak komutatif.'),
+  pgk('T24', 3, 'Diketahui f(x) = x² dan g(x) = x + 2. Pernyataan yang benar adalah …',
+    ['(f ∘ g)(x) = (x + 2)².', '(g ∘ f)(x) = x² + 2.', '(f ∘ g)(1) = 9.', '(g ∘ f)(1) = 3.', '(f ∘ g)(x) = x² + 2.'], [0, 1, 2, 3],
+    'Empat pernyataan pertama benar; E keliru — (f ∘ g)(x) = (x + 2)², bukan x² + 2.'),
+  bs('T33', 3, 'Jika f(x) = x + 2 dan g(x) = 3x, maka (f ∘ g)(x) = 3x + 2.', true,
+    'f(g(x)) = 3x + 2.'),
+  bs('T34', 3, 'Pada umumnya, komposisi fungsi tidak bersifat komutatif, sehingga (f ∘ g)(x) belum tentu sama dengan (g ∘ f)(x).', true,
+    'Benar — urutan komposisi memengaruhi hasil.'),
+
+  /* ==== Fungsi Invers ==== */
+  pg('T9', 4, 'Invers dari fungsi f(x) = 2x + 5 adalah …',
+    ['f⁻¹(x) = 2x − 5', 'f⁻¹(x) = (x − 5)/2', 'f⁻¹(x) = (x + 5)/2', 'f⁻¹(x) = 5 − 2x', 'f⁻¹(x) = x/2 + 5'], 1,
+    'y = 2x + 5 → x = (y − 5)/2 → f⁻¹(x) = (x − 5)/2.'),
+  pg('T10', 4, 'Jika f(x) = 3x − 6, maka nilai f⁻¹(9) adalah …',
+    ['3', '4', '5', '6', '7'], 2,
+    'f⁻¹(9) = (9 + 6)/3 = 5.'),
+  pg('T11', 4, 'Diketahui f(x) = (x + 4)/2. Invers fungsi tersebut adalah …',
+    ['f⁻¹(x) = 2x + 4', 'f⁻¹(x) = 2x − 4', 'f⁻¹(x) = (x − 4)/2', 'f⁻¹(x) = x + 2', 'f⁻¹(x) = x − 2'], 1,
+    'y = (x + 4)/2 → x = 2y − 4 → f⁻¹(x) = 2x − 4.'),
+  pg('T12', 4, 'Jika f(x) = 5x + 10, nilai f⁻¹(20) adalah …',
+    ['1', '2', '3', '4', '5'], 1,
+    'f⁻¹(20) = (20 − 10)/5 = 2.'),
+  pgk('T25', 4, 'Diketahui f(x) = 2x − 4. Pernyataan yang benar adalah …',
+    ['f⁻¹(x) = (x + 4)/2.', 'f⁻¹(6) = 5.', 'f(3) = 2.', 'f⁻¹(x) = 2x + 4.', 'f⁻¹(4) = 4.'], [0, 1, 2, 4],
+    'f⁻¹(x) = (x + 4)/2 → f⁻¹(6) = 5 dan f⁻¹(4) = 4; f(3) = 2. D keliru tanda.'),
+  pgk('T26', 4, 'Diketahui f(x) = (x − 3)/2. Pernyataan yang benar adalah …',
+    ['f⁻¹(x) = 2x + 3.', 'f⁻¹(2) = 7.', 'f(5) = 1.', 'f⁻¹(x) = 2x − 3.', 'f⁻¹(0) = 3.'], [0, 1, 2, 4],
+    'f⁻¹(x) = 2x + 3 → f⁻¹(2) = 7 dan f⁻¹(0) = 3; f(5) = 1. D keliru tanda.'),
+  bs('T35', 4, 'Jika f(x) = 4x + 8, maka inversnya adalah f⁻¹(x) = (x − 8)/4.', true,
+    'y = 4x + 8 → x = (y − 8)/4.'),
+  bs('T36', 4, 'Fungsi f(x) = 2x + 3 memiliki invers f⁻¹(x) = 2x − 3.', false,
+    'Yang benar f⁻¹(x) = (x − 3)/2.'),
+
+  /* ==== Jenis, Ordo, Transpose Matriks ==== */
+  pg('T13', 5, 'Matriks yang seluruh elemen di luar diagonal utamanya bernilai nol disebut …',
+    ['Matriks baris', 'Matriks kolom', 'Matriks diagonal', 'Matriks persegi panjang', 'Matriks nol'], 2,
+    'Hanya diagonal utama yang boleh tak nol = matriks diagonal.'),
+  pg('T14', 5, 'Diketahui matriks A = [[2, 3, 4], [5, 6, 7]]. Ordo matriks A adalah …',
+    ['2 × 2', '2 × 3', '3 × 2', '3 × 3', '1 × 3'], 1,
+    '2 baris, 3 kolom → 2 × 3.'),
+  pg('T15', 5, 'Diketahui matriks A = [[1, 2], [3, 4], [5, 6]]. Transpose dari matriks A adalah …',
+    ['[[1, 3, 5], [2, 4, 6]]', '[[1, 2, 3], [4, 5, 6]]', '[[1, 4], [2, 5], [3, 6]]', '[[2, 1], [4, 3], [6, 5]]', '[[5, 3, 1], [6, 4, 2]]'], 0,
+    'Baris jadi kolom: Aᵀ = [[1, 3, 5], [2, 4, 6]].'),
+  pgk('T27', 5, 'Diketahui matriks A = [[3, 0, 0], [0, 5, 0], [0, 0, 7]]. Pernyataan yang benar adalah …',
+    ['Matriks A berordo 3 × 3.', 'Matriks A merupakan matriks diagonal.', 'Matriks A merupakan matriks identitas.', 'Matriks A merupakan matriks persegi.', 'Semua elemen matriks A bernilai nol.'], [0, 1, 3],
+    'Diagonalnya 3, 5, 7 — bukan 1, jadi bukan identitas; elemen di luar diagonal nol.'),
+  pgk('T28', 5, 'Diketahui matriks B = [[1, 2, 3], [4, 5, 6]]. Pernyataan yang benar adalah …',
+    ['Ordo B adalah 2 × 3.', 'Transpose B berordo 3 × 2.', 'Jumlah baris matriks B adalah 3.', 'Bᵀ = [[1, 4], [2, 5], [3, 6]].', 'Matriks B merupakan matriks persegi.'], [0, 1, 3],
+    'B punya 2 baris (bukan 3) dan tidak persegi; transpose menukar ordo jadi 3 × 2.'),
+  bs('T37', 5, 'Matriks berordo 3 × 2 mempunyai 3 baris dan 2 kolom.', true,
+    'Ordo ditulis baris × kolom.'),
+  bs('T38', 5, 'Jika matriks A berordo 2 × 3, maka transpose A berordo 3 × 2.', true,
+    'Transpose menukar baris dan kolom.'),
+
+  /* ==== Operasi Matriks ==== */
+  pg('T16', 5, 'Diketahui A = [[2, 3], [4, 5]] dan B = [[1, 2], [3, 4]]. Hasil A + B adalah …',
+    ['[[3, 5], [7, 9]]', '[[1, 1], [1, 1]]', '[[2, 6], [12, 20]]', '[[3, 6], [7, 8]]', '[[4, 5], [6, 7]]'], 0,
+    'Jumlahkan seletak: 2+1, 3+2, 4+3, 5+4.'),
+  pg('T17', 5, 'Diketahui A = [[5, 7], [8, 9]] dan B = [[2, 3], [4, 5]]. Hasil A − B adalah …',
+    ['[[3, 4], [4, 4]]', '[[7, 10], [12, 14]]', '[[3, 3], [4, 5]]', '[[2, 4], [4, 5]]', '[[1, 2], [3, 4]]'], 0,
+    '5−2, 7−3, 8−4, 9−5.'),
+  pg('T18', 5, 'Diketahui A = [[1, 2], [3, 4]] dan B = [[2, 0], [1, 2]]. Hasil perkalian AB adalah …',
+    ['[[2, 4], [6, 8]]', '[[4, 4], [10, 8]]', '[[4, 2], [8, 4]]', '[[3, 4], [7, 8]]', '[[2, 2], [4, 6]]'], 1,
+    'Baris × kolom: 1·2+2·1 = 4; 1·0+2·2 = 4; 3·2+4·1 = 10; 3·0+4·2 = 8.'),
+  pg('T19', 5, 'Diketahui matriks A berordo 2 × 3 dan matriks B berordo 3 × 2. Ordo hasil perkalian AB adalah …',
+    ['2 × 2', '2 × 3', '3 × 2', '3 × 3', '2 × 1'], 0,
+    'Kolom A (3) = baris B (3); hasilnya (baris A) × (kolom B) = 2 × 2.'),
+  pg('T20', 5, 'Diketahui A = [[2, 1], [0, 3]] dan B = [[1, 2], [4, 1]]. Hasil AB adalah …',
+    ['[[6, 5], [12, 3]]', '[[2, 4], [12, 3]]', '[[6, 4], [12, 11]]', '[[5, 6], [3, 12]]', '[[2, 3], [4, 6]]'], 0,
+    '2·1+1·4 = 6; 2·2+1·1 = 5; 0·1+3·4 = 12; 0·2+3·1 = 3.'),
+  pgk('T29', 5, 'Diketahui A = [[1, 2], [3, 4]] dan B = [[2, 1], [0, 3]]. Pernyataan yang benar adalah …',
+    ['A + B = [[3, 3], [3, 7]].', 'A − B = [[−1, 1], [3, 1]].', 'A + B = [[2, 3], [3, 7]].', 'B − A = [[1, −1], [−3, −1]].', 'A − B = [[1, 1], [3, 1]].'], [0, 1, 3],
+    'Hitung seletak: A+B = [[3,3],[3,7]], A−B = [[−1,1],[3,1]], B−A = kebalikannya. C dan E angkanya keliru.'),
+  pgk('T30', 5, 'Diketahui A = [[1, 2], [0, 1]] dan B = [[2, 0], [3, 1]]. Pernyataan yang benar adalah …',
+    ['AB = [[8, 2], [3, 1]].', 'BA = [[2, 4], [3, 7]].', 'AB = BA.', 'AB berordo 2 × 2.', 'Perkalian matriks selalu bersifat komutatif.'], [0, 1, 3],
+    'AB = [[8,2],[3,1]] dan BA = [[2,4],[3,7]] — berbeda, jadi tidak komutatif.'),
+  bs('T39', 5, 'Penjumlahan dua matriks dapat dilakukan apabila kedua matriks mempunyai ordo yang sama.', true,
+    'Syarat penjumlahan: orde sama.'),
+  bs('T40', 5, 'Jika A berordo 2 × 3 dan B berordo 2 × 2, maka perkalian AB dapat dilakukan.', false,
+    'Kolom A (3) ≠ baris B (2) — AB tidak terdefinisi.'),
+];
+
+export const TUK_MAP = new Map(TUK.map(q => [q.id, q]));
